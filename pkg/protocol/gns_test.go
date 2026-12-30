@@ -75,17 +75,44 @@ func TestX25519HandshakeAndAntiReplay(t *testing.T) {
 		t.Fatalf("expected ErrAuthFailed on tampered AAD header, got %v", err)
 	}
 
-	// 7. Out-of-order delivery within 64-packet window should succeed
-	wire3 := cliCodec.Seal([]byte("pkt-3"), ChannelCombatTick, 210)
-	wire4 := cliCodec.Seal([]byte("pkt-4"), ChannelCombatTick, 210)
-	if _, _, _, err := srvCodec.Open(wire4); err != nil {
-		t.Fatalf("wire4 open failed: %v", err)
+	// 7. Out-of-order delivery within 2048-packet window should succeed
+	var burst [][]byte
+	for i := 0; i < 2050; i++ {
+		burst = append(burst, cliCodec.Seal([]byte("pkt"), ChannelCombatTick, 64))
 	}
-	if _, _, _, err := srvCodec.Open(wire3); err != nil {
-		t.Fatalf("out-of-order wire3 within 64-bit window should succeed, got: %v", err)
+	// Accept highest packet in burst (seq = 2052, index = 2049)
+	if _, _, _, err := srvCodec.Open(burst[2049]); err != nil {
+		t.Fatalf("highest burst packet open failed: %v", err)
 	}
-	// Replaying wire3 again must fail
-	if _, _, _, err := srvCodec.Open(wire3); !errors.Is(err, ErrReplayDetected) {
-		t.Fatalf("replayed wire3 must fail with ErrReplayDetected, got %v", err)
+	// Packet 2048 behind (index 1) must be rejected as outside 2048-bit window
+	if _, _, _, err := srvCodec.Open(burst[1]); !errors.Is(err, ErrReplayDetected) {
+		t.Fatalf("packet 2048 behind must fail with ErrReplayDetected, got %v", err)
+	}
+	// Packet 2047 behind (index 2) and 150 behind (index 1899) must succeed
+	if _, _, _, err := srvCodec.Open(burst[2]); err != nil {
+		t.Fatalf("packet 2047 behind should succeed within 2048-bit window, got %v", err)
+	}
+	if _, _, _, err := srvCodec.Open(burst[2]); !errors.Is(err, ErrReplayDetected) {
+		t.Fatalf("replayed burst[2] must fail with ErrReplayDetected, got %v", err)
+	}
+	if _, _, _, err := srvCodec.Open(burst[1899]); err != nil {
+		t.Fatalf("packet 150 behind should succeed within 2048-bit window, got %v", err)
+	}
+
+	// 8. Anti-amplification Valve probe gate check
+	if IsValveHandshakeProbe([]byte{0x20, 0, 0}) {
+		t.Fatalf("short 0x20 must not pass anti-amplification probe gate")
+	}
+	probe := make([]byte, 512)
+	probe[0] = ValveChallengeRequest
+	binary.LittleEndian.PutUint16(probe[1:3], 5)
+	probe[3] = 0x0d
+	binary.LittleEndian.PutUint32(probe[4:8], 0x12345678)
+	if !IsValveHandshakeProbe(probe) {
+		t.Fatalf("512B 0x20 probe should pass Valve probe gate")
+	}
+	rej := RejectForPacket(probe)
+	if len(rej) != 512 || rej[0] != ValveConnectionClosed {
+		t.Fatalf("expected 512B 0x24 reject, got len=%d lead=0x%02x", len(rej), rej[0])
 	}
 }

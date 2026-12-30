@@ -48,6 +48,11 @@ def encode_json(data: dict, remark_override: str | None = None) -> str:
     shaper = outbound.get("shaper") or {}
 
     params = []
+    wire_ver = outbound.get("wire_version", 0)
+    if isinstance(wire_ver, str):
+        wire_ver = {"auto": 0, "dual": 0, "v1": 1, "1": 1, "v2": 2, "2": 2}.get(wire_ver.strip().lower(), 0)
+    if int(wire_ver or 0) != 0:
+        params.append(f"v={int(wire_ver)}")
     for qk, jk in (
         ("ds", "data_shards"),
         ("ps", "parity_shards"),
@@ -109,7 +114,7 @@ def decode_uri(uri: str) -> dict:
 
     qs = parse_qs(parsed.query)
     remark = unquote(parsed.fragment or "").strip() or f"cs2world_{server}:{port}"
-    return {
+    out = {
         "type": "cs2world",
         "tag": remark,
         "server": server,
@@ -130,6 +135,10 @@ def decode_uri(uri: str) -> dict:
             "fastdl_chunk_size": _pick_int(qs, DEFAULTS["fastdl"], "fastdl", "fastdl_chunk", "fastdl_chunk_size"),
         },
     }
+    wv = _pick_int(qs, 0, "v", "wire", "wire_version")
+    if wv != 0:
+        out["wire_version"] = wv
+    return out
 
 
 def main():

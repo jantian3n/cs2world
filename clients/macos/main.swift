@@ -10,12 +10,12 @@ private func receive(_ context: UnsafeMutableRawPointer?, _ bytes: UnsafePointer
 
 @MainActor
 private final class Client: NSObject, NSApplicationDelegate, NSWindowDelegate {
-    private let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 620, height: 400),
-                                  styleMask: [.titled, .closable, .miniaturizable, .resizable],
-                                  backing: .buffered, defer: false)
-    private let config = NSTextView()
-    private let status = NSTextField(labelWithString: "Disconnected")
-    private let mode = NSButton(checkboxWithTitle: "Route system traffic through utun", target: nil, action: nil)
+    private lazy var window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 620, height: 400),
+                                       styleMask: [.titled, .closable, .miniaturizable, .resizable],
+                                       backing: .buffered, defer: false)
+    private lazy var config = NSTextView()
+    private lazy var status = NSTextField(labelWithString: "Disconnected")
+    private lazy var mode = NSButton(checkboxWithTitle: "Route system traffic through utun", target: nil, action: nil)
     private var handle: UInt64 = 0
     private var startId: Int64 = 0
     private var authId: Int64 = 0
@@ -23,6 +23,10 @@ private final class Client: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var stopId: Int64 = 0
     private var verificationReceipt: URL?
     private var verifiedStop = false
+
+    nonisolated override init() {
+        super.init()
+    }
 
     func applicationDidFinishLaunching(_ note: Notification) {
         let arguments = ProcessInfo.processInfo.arguments

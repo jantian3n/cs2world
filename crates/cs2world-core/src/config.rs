@@ -9,6 +9,18 @@ use std::net::SocketAddr;
 
 pub use cs2world_proto::{a2s::Config as A2sConfig, shaper::Config as ShaperConfig};
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum WireMode {
+    /// Client: try Wire v2 first, fall back to Wire v1 for legacy servers.
+    /// Server: dual-mode accepting both Wire v2 and legacy Wire v1.
+    #[default]
+    Auto,
+    /// Legacy Wire v1 (`0x01`/`0x03`/`0x82`).
+    V1,
+    /// Strict Wire v2 (`0x22`/`0x23` 512B Valve-aligned handshake + header obfuscation).
+    V2,
+}
+
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct KcpConfig {
@@ -36,6 +48,7 @@ pub struct Node {
     pub server: String,
     pub server_port: u16,
     pub psk: String,
+    pub wire_version: WireMode,
     pub kcp: KcpConfig,
     pub shaper: ShaperConfig,
 }
@@ -44,6 +57,7 @@ impl fmt::Debug for Node {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Node")
             .field("server_port", &self.server_port)
+            .field("wire_version", &self.wire_version)
             .field("kcp", &self.kcp)
             .finish_non_exhaustive()
     }
@@ -53,6 +67,7 @@ impl fmt::Debug for Node {
 pub struct ServerConfig {
     pub listen: SocketAddr,
     pub psk: String,
+    pub wire_version: WireMode,
     pub kcp: KcpConfig,
     pub shaper: ShaperConfig,
     pub a2s: A2sConfig,
@@ -113,6 +128,41 @@ fn secret(v: &Value, path: &str) -> io::Result<String> {
         .filter(|p| !p.is_empty())
         .map(str::to_owned)
         .ok_or_else(|| invalid(&format!("{path}.psk"), "nonempty string required"))
+}
+
+fn wire_mode(v: &Value, path: &str) -> io::Result<WireMode> {
+    let Some(raw) = v.get("wire_version") else {
+        return Ok(WireMode::Auto);
+    };
+    if raw.is_null() {
+        return Ok(WireMode::Auto);
+    }
+    if let Some(n) = raw.as_i64() {
+        return match n {
+            0 => Ok(WireMode::Auto),
+            1 => Ok(WireMode::V1),
+            2 => Ok(WireMode::V2),
+            _ => Err(invalid(
+                &format!("{path}.wire_version"),
+                "expected 0 (auto), 1 (v1), or 2 (v2)",
+            )),
+        };
+    }
+    if let Some(s) = raw.as_str() {
+        return match s.trim().to_ascii_lowercase().as_str() {
+            "" | "auto" | "dual" | "0" => Ok(WireMode::Auto),
+            "1" | "v1" => Ok(WireMode::V1),
+            "2" | "v2" => Ok(WireMode::V2),
+            _ => Err(invalid(
+                &format!("{path}.wire_version"),
+                "expected auto, dual, v1, or v2",
+            )),
+        };
+    }
+    Err(invalid(
+        &format!("{path}.wire_version"),
+        "expected integer or string",
+    ))
 }
 
 fn kcp(v: &Value, p: &str) -> io::Result<KcpConfig> {
@@ -273,7 +323,7 @@ impl Config {
         let config = serde_json::json!({
             "inbounds":[{"type":"mixed","listen":"127.0.0.1","listen_port":17890}],
             "outbounds":[{"type":"cs2world","tag":"proxy","server":node.server,
-                "server_port":node.server_port,"psk":node.psk,"kcp":node.kcp,"shaper":node.shaper},
+                "server_port":node.server_port,"psk":node.psk,"wire_version":node.wire_version,"kcp":node.kcp,"shaper":node.shaper},
                 {"type":"direct","tag":"direct"}],
             "route":{"rules":[{"ip_is_private":true,"outbound":"direct"}],"final":"proxy"}
         });
@@ -321,6 +371,7 @@ impl Config {
                     "listen",
                     "listen_port",
                     "psk",
+                    "wire_version",
                     "kcp",
                     "shaper",
                     "a2s",
@@ -369,6 +420,7 @@ impl Config {
                             "server",
                             "server_port",
                             "psk",
+                            "wire_version",
                             "kcp",
                             "shaper",
                         ],
@@ -393,6 +445,7 @@ impl Config {
                         server,
                         server_port,
                         psk: secret(o, &p)?,
+                        wire_version: wire_mode(o, &p)?,
                         kcp: kcp(o, &p)?,
                         shaper: shaper(o, &p)?,
                     });
@@ -436,6 +489,7 @@ impl Config {
             Ok(Self::Server(ServerConfig {
                 listen,
                 psk: secret(input, p)?,
+                wire_version: wire_mode(input, p)?,
                 kcp: kcp(input, p)?,
                 shaper: shaper(input, p)?,
                 a2s: optional(input, "a2s", p)?,

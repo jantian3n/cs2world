@@ -8,8 +8,9 @@ use crate::gns::{COMBAT, FAST_DL, OVERHEAD, VALVE_SDR_MAX_UDP};
 
 /// Legacy 46ms poll interval retained for compatibility.
 pub const DUMMY_POLL_MS: u64 = 46;
-/// Real CS2 64Hz subtick cadence (~15.625ms -> 16ms timer tick).
+/// Real CS2 64Hz subtick cadence (~15.625ms -> 16ms mean timer tick, 14..=18ms jitter).
 pub const HEARTBEAT_POLL_MS: u64 = 16;
+pub const HEARTBEAT_MIN_IDLE_MS: u64 = 14;
 /// Empirical real CS2 uplink UDP payload ceiling (bytes).
 pub const UPLINK_MAX_UDP: usize = 1069;
 /// Empirical real CS2 downlink UDP payload ceiling (bytes).
@@ -239,7 +240,7 @@ impl Shaper {
     pub fn dummy(&mut self, now_ms: u64, rng: &mut impl RngCore) -> Option<usize> {
         let idle = now_ms.saturating_sub(self.last_real);
         if !self.config.enabled
-            || idle < HEARTBEAT_POLL_MS
+            || idle < HEARTBEAT_MIN_IDLE_MS
             || idle > self.config.idle_sleep_seconds.saturating_mul(1000)
         {
             return None;
@@ -264,14 +265,14 @@ mod tests {
             },
             0,
         );
-        assert!(s.dummy(15, &mut rng).is_none());
-        for t in [16, 46, 1000] {
+        assert!(s.dummy(13, &mut rng).is_none());
+        for t in [14, 16, 46, 1000] {
             assert!((48..=128).contains(&s.dummy(t, &mut rng).unwrap()));
         }
         assert!(s.dummy(1001, &mut rng).is_none());
         assert_eq!(s.plan(481, 1100, &mut rng).0, FAST_DL);
-        assert!(s.dummy(1115, &mut rng).is_none());
-        assert!(s.dummy(1116, &mut rng).is_some());
+        assert!(s.dummy(1113, &mut rng).is_none());
+        assert!(s.dummy(1114, &mut rng).is_some());
         for _ in 0..12 {
             assert_eq!(s.plan(480, 1500, &mut rng).0, COMBAT);
         }

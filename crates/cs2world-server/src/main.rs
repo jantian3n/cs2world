@@ -24,7 +24,7 @@ async fn run() -> io::Result<()> {
             windows_service::dispatch(Path::new(file).canonicalize()?)?
         }
         [cmd] if cmd == "version" || cmd == "--version" => {
-            println!("cs2world-server {} (wire 0.0.1)", env!("CARGO_PKG_VERSION"));
+            println!("cs2world-server {} (wire v2 / v1-compat)", env!("CARGO_PKG_VERSION"));
         }
         [cmd, flag, file] if (cmd == "check" || cmd == "run") && flag == "-c" => {
             let path = Path::new(file);

@@ -1,4 +1,4 @@
-use cs2world_proto::a2s::{parse_info, Info, INFO_QUERY};
+use cs2world_proto::a2s::{parse_challenge, parse_info, Info, INFO_QUERY};
 use std::io;
 use std::time::Duration;
 use tokio::net::lookup_host;
@@ -32,7 +32,15 @@ pub async fn probe(host: &str, port: u16) -> io::Result<Probe> {
     let mut reply = [0u8; 2048];
     let n = timeout(Duration::from_millis(2500), async {
         socket.send(INFO_QUERY).await?;
-        socket.recv(&mut reply).await
+        let n = socket.recv(&mut reply).await?;
+        if let Ok(challenge) = parse_challenge(&reply[..n]) {
+            let mut second = Vec::with_capacity(INFO_QUERY.len() + 4);
+            second.extend_from_slice(INFO_QUERY);
+            second.extend_from_slice(&challenge.to_le_bytes());
+            socket.send(&second).await?;
+            return socket.recv(&mut reply).await;
+        }
+        Ok(n)
     })
     .await
     .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "A2S_INFO timed out"))??;

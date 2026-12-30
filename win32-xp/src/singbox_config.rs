@@ -24,7 +24,7 @@ pub fn core_config(node: &Cs2Node, s: &AppSettings) -> io::Result<Config> {
     }
     let config = json!({
         "inbounds":[{"type":"mixed","listen":"127.0.0.1","listen_port":s.mixed_port}],
-        "outbounds":[{"type":"cs2world","tag":"proxy","server":node.server,"server_port":node.server_port,"psk":node.psk,"kcp":node.kcp,"shaper":node.shaper},{"type":"direct","tag":"direct"}],
+        "outbounds":[{"type":"cs2world","tag":"proxy","server":node.server,"server_port":node.server_port,"psk":node.psk,"wire_version":node.wire_version,"kcp":node.kcp,"shaper":node.shaper},{"type":"direct","tag":"direct"}],
         "route":{"rules":rules,"final":final_tag}
     });
     Config::from_json(&config.to_string())

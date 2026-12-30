@@ -206,7 +206,11 @@ jobs:
         with:
           distribution: temurin
           java-version: '17'
-      - uses: android-actions/setup-android@v3
+      - name: Configure Android SDK tools
+        run: |
+          cmdline=$(find "$ANDROID_HOME/cmdline-tools" -maxdepth 2 -name bin -type d | sort -V | tail -n 1)
+          echo "$cmdline" >> "$GITHUB_PATH"
+          yes | "$cmdline/sdkmanager" --licenses >/dev/null || true
       - name: Install Android 35 and NDK r27c
         run: |
           sdkmanager "platforms;android-35" "build-tools;35.0.0" "ndk;27.2.12479018"
@@ -243,7 +247,11 @@ jobs:
         with:
           distribution: temurin
           java-version: '17'
-      - uses: android-actions/setup-android@v3
+      - name: Configure Android SDK tools
+        run: |
+          cmdline=$(find "$ANDROID_HOME/cmdline-tools" -maxdepth 2 -name bin -type d | sort -V | tail -n 1)
+          echo "$cmdline" >> "$GITHUB_PATH"
+          yes | "$cmdline/sdkmanager" --licenses >/dev/null || true
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
@@ -255,7 +263,9 @@ jobs:
         timeout-minutes: 20
         run: |
           sdkmanager "emulator" "system-images;android-35;default;x86_64"
-          echo no | avdmanager create avd -n cs2world-ci -k "system-images;android-35;default;x86_64"
+          export ANDROID_AVD_HOME="$HOME/.android/avd"
+          mkdir -p "$ANDROID_AVD_HOME"
+          echo no | avdmanager create avd -n cs2world-ci -k "system-images;android-35;default;x86_64" --force
           sudo chgrp "$(id -g)" /dev/kvm
           sudo chmod g+rw /dev/kvm
           export PATH="$ANDROID_HOME/platform-tools:$PATH"

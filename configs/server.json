@@ -11,7 +11,7 @@
     "rcv_wnd": 1024
   },
   "a2s": {
-    "server_name": "[Asia/HK] CS2 5v5 Competitive Practice #3 | 128Tick",
+    "server_name": "[Asia/HK] CS2 5v5 Competitive Practice #3 | Sub-Tick",
     "maps": [
       "de_mirage",
       "de_inferno",

@@ -162,7 +162,7 @@ class Relay:
                 self.client, target = addr, self.upstream
             if target is None:
                 continue
-            if data[:1] == b"\x82":
+            if data[:1] in (b"\x82", b"\x83"):
                 side = int(downstream)
                 self.count[side] += 1
                 if self.impair and 35 <= self.count[side] % 101 <= 39:
@@ -353,12 +353,14 @@ def measure_linux(server_pid, mixed, echo_port, idle, label):
           f"p50_ms={p50:.2f} p99_ms={p99:.2f}", flush=True)
 
 
-def run_pair(work, cli, srv, label, fec, origins, helper, ca, impair):
+def run_pair(work, cli, srv, label, fec, origins, helper, ca, impair, wire_version=None):
     mixed, udp = port(), port(socket.SOCK_DGRAM)
     data_shards, parity_shards = fec
     kcp = {"data_shards": data_shards, "parity_shards": parity_shards,
            "mtu": 1180, "snd_wnd": 1024, "rcv_wnd": 1024}
     wire = {"type":"cs2world", "psk":secrets.token_hex(32), "kcp":kcp, "shaper":{"enabled":True}}
+    if wire_version is not None:
+        wire["wire_version"] = wire_version
     with Relay(udp, impair) as relay, contextlib.ExitStack() as stack:
         server_json = {"inbounds":[dict(wire, listen=HOST, listen_port=udp, tag="node")],
                        "outbounds":[{"type":"direct","tag":"direct"}],"route":{"final":"direct"}}
@@ -453,6 +455,8 @@ def main():
                 if opts.fec not in ("all", name) and not (opts.fec == "both" and name in ("off", "on")):
                     continue
                 run_pair(work,cli,srv,label,fec,origins,helper,ca,not opts.no_loss)
+        if opts.direction == "both":
+            run_pair(work, rust, rust, "rust-v2", (10, 3), origins, helper, ca, not opts.no_loss, wire_version=2)
         clients = [("rust-client", rust), ("go-client", go)]
         selected_clients = [(label, exe) for label, exe in clients if opts.direction in ("both", label)]
         runpy.run_path(str(Path(__file__).with_name("shaper.py")))["run"](work, baseline, selected_clients)

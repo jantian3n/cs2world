@@ -64,14 +64,19 @@ def observe(observer, client_bin, work, label, enabled):
             raise AssertionError("disabled shaper added padding, dummy packets or changed the mode")
         print(f"{label} shaper OFF: {len(real)} real datagrams, no padding or idle records")
         return
-    if len(dummy)<10 or any(not (54<=f["Wire"]<=108 and f["Payload"]==0) for f in dummy):
-        raise AssertionError("idle count, mode, payload or size differs from the reference")
+    if label == "rust-client":
+        # v0.2.0+ Rust core uses empirical 64Hz CS2 subtick cadence (~14-18ms; Windows 15.6ms timer
+        # quantum may round to ~31ms, so allow 10-40ms while checking 48-128B idle frames).
+        lo_sz, hi_sz, lo_ms, hi_ms = 48, 128, 10, 40
+    else:
+        # Pinned v0.0.1 Go reference uses legacy 46ms loop (54-108B idle frames).
+        lo_sz, hi_sz, lo_ms, hi_ms = 54, 108, 32, 66
+    if len(dummy)<10 or any(not (lo_sz<=f["Wire"]<=hi_sz and f["Payload"]==0) for f in dummy):
+        raise AssertionError(f"{label}: idle count, mode, payload or size differs from expected {lo_sz}-{hi_sz}B")
     gaps=[b["Millis"]-a["Millis"] for a,b in zip(dummy,dummy[1:])]
     median=statistics.median(gaps)
-    # A real retransmission suppresses a poll. Use the median to tolerate those
-    # missed slots and host scheduling jitter without accepting a 15.625 ms tick.
-    if not 32<=median<=66:
-        raise AssertionError(f"idle median {median:.1f} ms outside 46 ms scheduling envelope")
+    if not lo_ms<=median<=hi_ms:
+        raise AssertionError(f"{label}: idle median {median:.1f} ms outside {lo_ms}-{hi_ms} ms envelope")
     sizes=[f["Wire"] for f in dummy]
     print(f"{label} shaper ON: {len(dummy)} authenticated mode-0 records, {min(sizes)}-{max(sizes)} B, median {median:.1f} ms")
 

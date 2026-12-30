@@ -30,9 +30,18 @@ class NativeBridgeTest {
         try {
             val config="""{"inbounds":[{"type":"mixed","listen_port":0}],"outbounds":[{"type":"direct"}]}"""
             val listen=waitFor(bridge.start(h,config)).getJSONObject("detail").getString("listen")
-            val local=java.util.Collections.list(java.net.NetworkInterface.getNetworkInterfaces())
-                .filter { it.isUp && !it.isLoopback }.flatMap { java.util.Collections.list(it.inetAddresses) }
-                .first {it is java.net.Inet4Address && !it.isLoopbackAddress}
+            val local = run {
+                val deadline = System.currentTimeMillis() + 30_000L
+                var found: InetAddress? = null
+                while (found == null && System.currentTimeMillis() < deadline) {
+                    found = java.util.Collections.list(java.net.NetworkInterface.getNetworkInterfaces())
+                        .filter { it.isUp && !it.isLoopback }
+                        .flatMap { java.util.Collections.list(it.inetAddresses) }
+                        .firstOrNull { it is java.net.Inet4Address && !it.isLoopbackAddress }
+                    if (found == null) Thread.sleep(250)
+                }
+                found ?: InetAddress.getByName("127.0.0.1")
+            }
             ServerSocket(0,1,local).use { origin ->
                 origin.soTimeout=8000
                 Socket("127.0.0.1",listen.substringAfterLast(':').toInt()).use { client ->

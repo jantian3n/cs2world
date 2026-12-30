@@ -72,6 +72,8 @@ pub struct Node {
     pub server_port: u16,
     pub psk: String,
     #[serde(default)]
+    pub wire_version: i64,
+    #[serde(default)]
     pub kcp: Kcp,
     #[serde(default)]
     pub shaper: LinkShaper,
@@ -82,6 +84,7 @@ impl fmt::Debug for Node {
             .field("name", &self.name)
             .field("server", &self.server)
             .field("server_port", &self.server_port)
+            .field("wire_version", &self.wire_version)
             .field("kcp", &self.kcp)
             .field("shaper", &self.shaper)
             .finish_non_exhaustive()
@@ -278,6 +281,7 @@ pub fn parse(input: &str, dialect: Dialect) -> Result<Node, Error> {
             256,
         ),
     };
+    let wire_version = num(&["v", "wire", "wire_version"], 0, 0);
     let name = if parts.name.is_empty() {
         format!("cs2world_{}:{}", parts.host, parts.port)
     } else {
@@ -288,6 +292,7 @@ pub fn parse(input: &str, dialect: Dialect) -> Result<Node, Error> {
         server: parts.host,
         server_port: parts.port,
         psk: parts.psk,
+        wire_version,
         kcp,
         shaper,
     })
@@ -306,6 +311,9 @@ pub fn encode(node: &Node, dialect: Dialect) -> Result<String, Error> {
     let (k, s) = (&node.kcp, &node.shaper);
     let (kd, sd) = (Kcp::default(), LinkShaper::default());
     let mut params = Vec::new();
+    if node.wire_version != 0 {
+        params.push(format!("v={}", node.wire_version));
+    }
     for (key, v, def) in [
         ("ds", k.data_shards, kd.data_shards),
         ("ps", k.parity_shards, kd.parity_shards),
@@ -461,5 +469,11 @@ mod tests {
             .contains("ds=0&ps=0&shaper=0"));
         n.psk = " secret ".into();
         assert_eq!(encode(&n, Dialect::Win32), Err(Error::LossyPsk));
+        let v2 = parse("cs2world://key@host:27015?v=2#V2", Dialect::Win32).unwrap();
+        assert_eq!(v2.wire_version, 2);
+        assert_eq!(
+            encode(&v2, Dialect::Python).unwrap(),
+            "cs2world://key@host:27015?v=2#V2"
+        );
     }
 }

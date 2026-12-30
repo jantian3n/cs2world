@@ -13,10 +13,21 @@ import (
 	"cs2-ghost/pkg/shaper"
 )
 
-const sessionIdleTimeoutSec = 900 // 15 minutes
+const (
+	sessionIdleTimeoutSec = 900 // 15 minutes
+	handshakeCacheTTLSec  = 125
+	handshakeCacheMax     = 8192
+)
+
+type cachedHandshake struct {
+	seenUnix    int64
+	origin      string
+	reply       []byte
+	retriesLeft int
+}
 
 // GNSPacketConn wraps a raw UDP PacketConn to implement Valve GameNetworkingSockets
-// 1-RTT X25519 PFS handshake, per-session AES-256-GCM encryption, 64-bit anti-replay window,
+// 1-RTT X25519 PFS handshake, per-session AES-256-GCM encryption, 2048-bit anti-replay window,
 // AI 64-Tick traffic shaping, and active probe defense.
 type GNSPacketConn struct {
 	raw       net.PacketConn
@@ -33,6 +44,7 @@ type GNSPacketConn struct {
 	sessMu    sync.RWMutex
 	byConnID  map[uint32]*protocol.GNSCodec
 	byAddrStr map[string]*protocol.GNSCodec
+	seenHS    map[[32]byte]*cachedHandshake
 
 	closed    int32
 	closeCh   chan struct{}
@@ -59,6 +71,7 @@ func NewServerPacketConn(raw net.PacketConn, psk string, a2sCfg a2s.ServerConfig
 		isServer:  true,
 		byConnID:  make(map[uint32]*protocol.GNSCodec),
 		byAddrStr: make(map[string]*protocol.GNSCodec),
+		seenHS:    make(map[[32]byte]*cachedHandshake),
 		closeCh:   make(chan struct{}),
 		readBuf:   make([]byte, 2048),
 	}
@@ -132,6 +145,7 @@ func (c *GNSPacketConn) sessionCleanupLoop() {
 			return
 		case <-ticker.C:
 			cutoff := time.Now().Unix() - sessionIdleTimeoutSec
+			hsCutoff := time.Now().Unix() - handshakeCacheTTLSec
 			c.sessMu.Lock()
 			for id, sess := range c.byConnID {
 				if sess.LastActiveUnix() < cutoff {
@@ -141,6 +155,11 @@ func (c *GNSPacketConn) sessionCleanupLoop() {
 			for addrStr, sess := range c.byAddrStr {
 				if sess.LastActiveUnix() < cutoff {
 					delete(c.byAddrStr, addrStr)
+				}
+			}
+			for pub, entry := range c.seenHS {
+				if entry.seenUnix < hsCutoff {
+					delete(c.seenHS, pub)
 				}
 			}
 			c.sessMu.Unlock()
@@ -201,16 +220,42 @@ func (c *GNSPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
 
 			// Step 2: 1-RTT X25519 PFS Handshake (ConnectRequest 0x01 -> ConnectOK 0x03)
 			if len(pkt) >= protocol.ConnectReqMinSize && pkt[0] == protocol.GNSFlagConnectReq {
+				var pubKey [32]byte
+				copy(pubKey[:], pkt[5:37])
+				nowUnix := time.Now().Unix()
+
+				c.sessMu.Lock()
+				if entry, ok := c.seenHS[pubKey]; ok && nowUnix-entry.seenUnix <= handshakeCacheTTLSec {
+					var cached []byte
+					if entry.origin == addr.String() && entry.retriesLeft > 0 {
+						entry.retriesLeft--
+						cached = entry.reply
+					}
+					c.sessMu.Unlock()
+					if cached != nil {
+						_, _ = c.raw.WriteTo(cached, addr)
+					}
+					continue
+				}
+				c.sessMu.Unlock()
+
 				resp, newCodec, herr := protocol.HandleConnectRequest(pkt, c.psk)
 				if herr != nil {
-					reject := protocol.BuildGNSRejectPacket("Server is full (20/20). VAC authentication required.")
-					_, _ = c.raw.WriteTo(reject, addr)
+					// Silently drop unauthenticated short handshakes to avoid UDP reflection.
 					atomic.AddUint64(&c.ProbesRejected, 1)
 					continue
 				}
 				c.sessMu.Lock()
 				c.byConnID[newCodec.ConnID()] = newCodec
 				c.byAddrStr[addr.String()] = newCodec
+				if len(c.seenHS) < handshakeCacheMax {
+					c.seenHS[pubKey] = &cachedHandshake{
+						seenUnix:    nowUnix,
+						origin:      addr.String(),
+						reply:       append([]byte(nil), resp...),
+						retriesLeft: 2,
+					}
+				}
 				c.sessMu.Unlock()
 
 				_, _ = c.raw.WriteTo(resp, addr)
@@ -222,8 +267,9 @@ func (c *GNSPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
 			// Step 3: Lookup Ephemeral Session by SessionConnID
 			connID, ok := protocol.ExtractConnID(pkt)
 			if !ok {
-				reject := protocol.BuildGNSRejectPacket("Server is full (20/20). VAC authentication required.")
-				_, _ = c.raw.WriteTo(reject, addr)
+				if protocol.IsValveHandshakeProbe(pkt) {
+					_, _ = c.raw.WriteTo(protocol.RejectForPacket(pkt), addr)
+				}
 				atomic.AddUint64(&c.ProbesRejected, 1)
 				continue
 			}
@@ -233,25 +279,20 @@ func (c *GNSPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
 			c.sessMu.RUnlock()
 
 			if sess == nil {
-				reject := protocol.BuildGNSRejectPacket("Server is full (20/20). VAC authentication required.")
-				_, _ = c.raw.WriteTo(reject, addr)
 				atomic.AddUint64(&c.ProbesRejected, 1)
 				continue
 			}
 
-			// Step 4: AEAD Decryption + 64-bit Anti-Replay Sliding Window Check
+			// Step 4: AEAD Decryption + 2048-bit Anti-Replay Sliding Window Check
 			realPayload, mode, _, openErr := sess.Open(pkt)
 			if openErr != nil {
 				if errors.Is(openErr, protocol.ErrReplayDetected) {
-					// Silently drop replay attacks without leaking any side-channel response
 					cnt := atomic.AddUint64(&c.ReplaysBlocked, 1)
 					if cnt <= 20 || cnt%100 == 0 {
 						log.Printf("[Anti-Replay] Silently dropped replayed packet from %s (connID=0x%08x, total=%d)", addr, connID, cnt)
 					}
 					continue
 				}
-				reject := protocol.BuildGNSRejectPacket("Server is full (20/20). VAC authentication required.")
-				_, _ = c.raw.WriteTo(reject, addr)
 				atomic.AddUint64(&c.ProbesRejected, 1)
 				continue
 			}

@@ -65,6 +65,8 @@ pub struct Cs2Node {
     pub server_port: u16,
     pub psk: String,
     #[serde(default)]
+    pub wire_version: u8,
+    #[serde(default)]
     pub kcp: KcpConfig,
     #[serde(default)]
     pub shaper: ShaperConfig,

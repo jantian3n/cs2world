@@ -1,20 +1,21 @@
 #!/usr/bin/env bash
 # CS2WORLD_MANAGED_SCRIPT=2
 #
-# CS2World Rust Server (v0.2.0) 一键部署、平滑升级与管理脚本
+# CS2World Rust Server (v0.3.0) 一键部署、平滑升级与管理脚本
 #   Repository: https://github.com/jantian3n/cs2world
 #   Features:
-#     - 纯 Rust 单文件 cs2world-server（零 GC 抖动、内嵌真实 CS2 64Hz 经验分布整形 + Valve GNS 0x24 拒绝响应）
-#     - 自动检测旧版 Go (sing-box-cs2world) 配置并原地无缝继承端口、PSK、房间名与 KCP 参数
+#     - 纯 Rust 单文件 cs2world-server（Wire v2 Valve 512B 握手 + 头部混淆 + 2048-bit 防重放 + 零放大主动探测防御）
+#     - 服务端默认双栈（Wire v2 + 兼容旧版 Wire v1 客户端平滑滚动升级）
+#     - 自动检测旧版 Go (sing-box-cs2world) 或 v0.2.x 配置并原地无缝继承端口、PSK、房间名与 KCP 参数
 #     - 优先拉取 GitHub Releases 预编译二进制，缺失时自动安装 Rust 工具链源码编译
 #     - 自动调优 Linux UDP 16MB 缓冲区与 BBR、放行防火墙 UDP 端口并注册 systemd 服务（支持 SIGHUP 热重载）
-#     - 内置 Valve A2S_INFO 与真实 CS2 (0x20 -> 0x24) 主动连接防御双项自检
-#     - 一键生成标准 cs2world:// 分享链接（兼容 CS2World-XP 与 v2rayN）
+#     - 内置 Valve A2S_INFO + 真实 CS2 (0x20 -> 0x24) + 防 UDP 反射放大三项自检
+#     - 一键生成标准 cs2world:// 分享链接（兼容 CS2World-XP / macOS / Android 与 v2rayN）
 
 set -Eeuo pipefail
 trap 'echo -e "\033[0;31m[ERR]\033[0m 脚本在第 ${LINENO} 行执行失败: ${BASH_COMMAND}" >&2' ERR
 
-SCRIPT_VERSION="0.2.0"
+SCRIPT_VERSION="0.3.0"
 GITHUB_REPO="${CS2WORLD_REPO:-jantian3n/cs2world}"
 GIT_REF="${CS2WORLD_REF:-main}"
 CS2WORLD_CMD="/usr/local/bin/cs2world"
@@ -201,6 +202,7 @@ write_server_config() {
       "listen": "0.0.0.0",
       "listen_port": ${port},
       "psk": "${psk}",
+      "wire_version": "auto",
       "kcp": {
         "data_shards": ${data_shards},
         "parity_shards": ${parity_shards},
@@ -262,6 +264,7 @@ kcp = inb.get('kcp', {})
 sh = inb.get('shaper', {})
 a2s = inb.get('a2s', {})
 params = {
+    'v': 2,
     'ds': kcp.get('data_shards', 10),
     'ps': kcp.get('parity_shards', 3),
     'mtu': kcp.get('mtu', 1180),
@@ -269,8 +272,8 @@ params = {
     'rw': kcp.get('rcv_wnd', 1024),
     'shaper': 1 if sh.get('enabled', True) else 0,
     'tick': sh.get('tick_rate_hz', 64),
-    'idle': sh.get('idle_sleep_seconds', 600),
-    'mean': sh.get('combat_mean_bytes', 720),
+    'sleep': sh.get('idle_sleep_seconds', 600),
+    'combat': sh.get('combat_mean_bytes', 720),
     'fastdl': sh.get('fastdl_chunk_size', 1257),
 }
 q = urllib.parse.urlencode(params)
@@ -324,7 +327,7 @@ run_self_test() {
     fi
     local port
     port="$(jq -r '.inbounds[0].listen_port' "${SERVER_CONF}")"
-    log_info "正在对 127.0.0.1:${port} 执行 A2S_INFO + Valve GNS (0x20 -> 0x24) 双项自检..."
+    log_info "正在对 127.0.0.1:${port} 执行 A2S_INFO + Valve GNS (0x20 -> 0x24) + 防放大三项自检..."
     python3 - "${port}" <<'PY'
 import socket, struct, sys
 port = int(sys.argv[1])
@@ -336,7 +339,6 @@ a2s_req = b'\xff\xff\xff\xffTSource Engine Query\x00'
 s.sendto(a2s_req, ('127.0.0.1', port))
 resp, _ = s.recvfrom(2048)
 if len(resp) >= 5 and resp[:4] == b'\xff\xff\xff\xff' and resp[4] == 0x41:
-    # Challenge response -> resend with 4-byte challenge
     s.sendto(a2s_req + resp[5:9], ('127.0.0.1', port))
     resp, _ = s.recvfrom(2048)
 assert len(resp) > 10 and resp[:5] == b'\xff\xff\xff\xffI', f'A2S_INFO 响应异常: {resp[:16]!r}'
@@ -345,7 +347,7 @@ print(f'[OK] A2S_INFO 伪装正常: 房间名 = {name}')
 
 # 2) Real CS2 SteamNetSockets 0x20 ChallengeRequest (512B padded with u16 LE length prefix)
 #    -> expect 512B padded 0x24 ConnectionClosed echoing to_connection_id
-cid = 0x20260202
+cid = 0x20260303
 gns_req = bytes([0x20]) + struct.pack('<H', 5) + bytes([0x0d]) + struct.pack('<I', cid) + bytes(504)
 s.sendto(gns_req, ('127.0.0.1', port))
 resp2, _ = s.recvfrom(2048)
@@ -355,6 +357,15 @@ proto = resp2[3:3 + plen]
 needle = bytes([0x25]) + struct.pack('<I', cid)
 assert needle in proto, 'GNS 0x24 未正确回显 to_connection_id'
 print(f'[OK] Valve GNS 0x24 拒绝防御正常: 512B 填充, 首字节=0x24, proto={plen}B, 回显 conn_id=0x{cid:08x}')
+
+# 3) Anti-amplification check: short garbage datagram must be silently dropped (0B reflected)
+s.settimeout(0.35)
+s.sendto(b'probe-junk', ('127.0.0.1', port))
+try:
+    unexpected, _ = s.recvfrom(2048)
+    raise AssertionError(f'短探测包触发了 {len(unexpected)}B 反射回包！')
+except socket.timeout:
+    print('[OK] UDP 防反射放大正常: 短异常探测包静默丢弃（0B 回包）')
 PY
 }
 
@@ -368,7 +379,7 @@ install_or_upgrade() {
     # 自动检测旧版配置（Go v0.0.1 或旧 Rust），实现零痛感继承
     local def_port="27015"
     local def_psk=""
-    local def_name="[Asia/HK] CS2 5v5 Competitive Practice #3 | 128Tick"
+    local def_name="[Asia/HK] CS2 5v5 Competitive Practice #3 | Sub-Tick"
     local def_ds="10"
     local def_ps="3"
     local def_mtu="1180"
@@ -378,7 +389,7 @@ install_or_upgrade() {
         log_ok "检测到已有配置 ${SERVER_CONF}，将默认继承原端口、PSK 与房间名（客户端无需重导链接）"
         def_port="$(jq -r '.inbounds[0].listen_port // 27015' "${SERVER_CONF}" 2>/dev/null || echo 27015)"
         def_psk="$(jq -r '.inbounds[0].psk // ""' "${SERVER_CONF}" 2>/dev/null || echo "")"
-        def_name="$(jq -r '.inbounds[0].a2s.server_name // "[Asia/HK] CS2 5v5 Competitive Practice #3 | 128Tick"' "${SERVER_CONF}" 2>/dev/null || echo "${def_name}")"
+        def_name="$(jq -r '.inbounds[0].a2s.server_name // "[Asia/HK] CS2 5v5 Competitive Practice #3 | Sub-Tick"' "${SERVER_CONF}" 2>/dev/null || echo "${def_name}")"
         def_ds="$(jq -r '.inbounds[0].kcp.data_shards // 10' "${SERVER_CONF}" 2>/dev/null || echo 10)"
         def_ps="$(jq -r '.inbounds[0].kcp.parity_shards // 3' "${SERVER_CONF}" 2>/dev/null || echo 3)"
         def_mtu="$(jq -r '.inbounds[0].kcp.mtu // 1180' "${SERVER_CONF}" 2>/dev/null || echo 1180)"
@@ -430,7 +441,7 @@ show_menu() {
     echo "  1) 安装 / 从 Go v0.0.1 平滑升级到纯 Rust v${SCRIPT_VERSION}"
     echo "  2) 查看服务状态与实时日志"
     echo "  3) 显示 cs2world:// 分享链接"
-    echo "  4) 执行 A2S + Valve GNS 0x24 双项自检"
+    echo "  4) 执行 A2S + Valve GNS 0x24 + 防放大三项自检"
     echo "  5) 重启服务"
     echo "  6) 卸载服务"
     echo "  0) 退出"

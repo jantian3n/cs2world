@@ -261,7 +261,7 @@ dependencies = [
 
 [[package]]
 name = "cs2world-core"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "bytes",
  "cs2world-proto",
@@ -290,7 +290,7 @@ dependencies = [
 
 [[package]]
 name = "cs2world-ffi"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "cs2world-core",
  "jni",
@@ -301,7 +301,7 @@ dependencies = [
 
 [[package]]
 name = "cs2world-proto"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "aes-gcm",
  "base64",
@@ -320,7 +320,7 @@ dependencies = [
 
 [[package]]
 name = "cs2world-server"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "cs2world-core",
  "tokio",
@@ -329,7 +329,7 @@ dependencies = [
 
 [[package]]
 name = "cs2world-xp"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "cs2world-core",
  "cs2world-proto",

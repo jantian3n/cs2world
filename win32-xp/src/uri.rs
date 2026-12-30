@@ -11,6 +11,7 @@ fn into_model(node: Node) -> Cs2Node {
         server: node.server,
         server_port: node.server_port,
         psk: node.psk,
+        wire_version: node.wire_version.clamp(0, 2) as u8,
         last_a2s: None,
         kcp: KcpConfig {
             data_shards: k.data_shards as u32,
@@ -43,6 +44,7 @@ pub fn encode_node_uri(node: &Cs2Node) -> Result<String, String> {
         server: node.server.clone(),
         server_port: node.server_port,
         psk: node.psk.clone(),
+        wire_version: i64::from(node.wire_version),
         kcp: Kcp {
             data_shards: k.data_shards.into(),
             parity_shards: k.parity_shards.into(),

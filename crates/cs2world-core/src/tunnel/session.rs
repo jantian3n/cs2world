@@ -2,11 +2,11 @@ use super::socket::{now_ms, transient};
 use super::stream::{Chunk, Command, Inbox, MuxStream};
 use crate::config::KcpConfig;
 use bytes::{Buf, Bytes, BytesMut};
-use cs2world_proto::gns::{self, Codec};
+use cs2world_proto::gns::{self, Codec, WireVersion};
 use cs2world_proto::mux::{self, Command as Op};
 use cs2world_proto::reliable::{extract_conv, Reliable};
 use cs2world_proto::shaper::Shaper;
-use rand_core::OsRng;
+use rand_core::{OsRng, RngCore};
 use std::collections::HashMap;
 use std::io;
 use std::net::SocketAddr;
@@ -26,6 +26,7 @@ pub(super) type Shaping = Arc<Mutex<Shaper>>;
 pub(super) struct Peer {
     pub wire: mpsc::Sender<Datagram>,
     pub stop: CancellationToken,
+    pub version: WireVersion,
 }
 pub(super) struct Endpoint {
     pub commands: mpsc::Sender<Command>,
@@ -132,12 +133,17 @@ impl Session {
     pub(super) fn server(p: Params, accept: mpsc::Sender<MuxStream>) -> Peer {
         let (wire, rx) = mpsc::channel(256);
         let stop = p.stop.clone();
+        let version = p.codec.wire_version();
         let (s, hold) = Self::new(p, None, Some(accept));
         tokio::spawn(async move {
             s.run(Some(rx)).await;
             drop(hold);
         });
-        Peer { wire, stop }
+        Peer {
+            wire,
+            stop,
+            version,
+        }
     }
 
     fn emit(&mut self, op: Op, id: u32, data: &[u8]) -> io::Result<()> {
@@ -236,12 +242,6 @@ impl Session {
                 }
             }
             Err(gns::Error::Replay) => {}
-            Err(_) if self.accept.is_some() => {
-                let _ = self
-                    .meter
-                    .send(&self.socket, &gns::reject_for_packet(wire), from)
-                    .await;
-            }
             Err(_) => {}
         }
         Ok(())
@@ -281,7 +281,9 @@ impl Session {
         let client = forwarded.is_none();
         let mut raw = [0u8; 2048];
         let mut tick = ticker(15);
-        let mut heartbeat = ticker(cs2world_proto::shaper::HEARTBEAT_POLL_MS);
+        let next_hb = || Duration::from_millis(14 + u64::from(OsRng.next_u32() % 5));
+        let heartbeat = time::sleep(next_hb());
+        tokio::pin!(heartbeat);
         let mut ping = ticker(15_000);
         let mut timeout = ticker(45_000);
         let started = Instant::now();
@@ -307,7 +309,8 @@ impl Session {
                 cmd=self.received.recv(),if can_write=>{
                     self.command(cmd.ok_or_else(disconnected)?)?;
                 }
-                _=heartbeat.tick(),if self.kcp.is_some()=>{
+                _= &mut heartbeat, if self.kcp.is_some()=>{
+                    heartbeat.as_mut().reset(Instant::now() + next_hb());
                     let size=self.shaping.lock().unwrap().dummy(now_ms(),&mut OsRng);
                     if let Some(size)=size{
                         let wire=self.codec.seal(&[],0,size,&mut OsRng).map_err(wire_error)?;

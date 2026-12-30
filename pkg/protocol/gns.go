@@ -78,14 +78,17 @@ var (
 	ErrHandshakeInvalid = errors.New("gns handshake authentication or timestamp invalid")
 )
 
-// ReplayWindow implements a 64-bit sliding window anti-replay filter (RFC 6479 style).
+// ReplayWindow implements a 2048-bit sliding window anti-replay filter (RFC 6479 / WireGuard grade).
+const ReplayWindowSize = 2048
+const replayWords = ReplayWindowSize / 64
+
 type ReplayWindow struct {
 	mu     sync.Mutex
 	maxSeq uint64
-	bitmap uint64
+	bitmap [replayWords]uint64
 }
 
-// CheckAndAccept verifies whether seq is fresh (not a duplicate and not older than maxSeq-63).
+// CheckAndAccept verifies whether seq is fresh (not a duplicate and not older than maxSeq-2047).
 // Returns true if accepted, false if it is a replay attack.
 func (w *ReplayWindow) CheckAndAccept(seq uint32) bool {
 	if seq == 0 {
@@ -97,30 +100,45 @@ func (w *ReplayWindow) CheckAndAccept(seq uint32) bool {
 
 	if w.maxSeq == 0 {
 		w.maxSeq = s
-		w.bitmap = 1
+		w.bitmap = [replayWords]uint64{}
+		w.bitmap[0] = 1
 		return true
 	}
 
 	if s > w.maxSeq {
 		shift := s - w.maxSeq
-		if shift >= 64 {
-			w.bitmap = 1
+		if shift >= ReplayWindowSize {
+			w.bitmap = [replayWords]uint64{}
+			w.bitmap[0] = 1
 		} else {
-			w.bitmap = (w.bitmap << shift) | 1
+			wordShift := int(shift / 64)
+			bitShift := uint(shift % 64)
+			for i := replayWords - 1; i >= 0; i-- {
+				var val uint64
+				if i >= wordShift {
+					val = w.bitmap[i-wordShift] << bitShift
+				}
+				if bitShift != 0 && i > wordShift {
+					val |= w.bitmap[i-wordShift-1] >> (64 - bitShift)
+				}
+				w.bitmap[i] = val
+			}
+			w.bitmap[0] |= 1
 		}
 		w.maxSeq = s
 		return true
 	}
 
 	diff := w.maxSeq - s
-	if diff >= 64 {
-		return false // Too old (outside sliding window)
+	if diff >= ReplayWindowSize {
+		return false // Too old (outside 2048-packet sliding window)
 	}
-	mask := uint64(1) << diff
-	if (w.bitmap & mask) != 0 {
+	word := int(diff / 64)
+	mask := uint64(1) << uint(diff%64)
+	if (w.bitmap[word] & mask) != 0 {
 		return false // Duplicate / Replay detected
 	}
-	w.bitmap |= mask
+	w.bitmap[word] |= mask
 	return true
 }
 
@@ -367,13 +385,12 @@ func (c *GNSCodec) Seal(payload []byte, channelMode byte, targetTotalLen int) []
 	binary.LittleEndian.PutUint32(outer[1:5], c.connID)
 	binary.BigEndian.PutUint32(outer[5:9], seq)
 
+	// Plaintext padding remains zero-filled before AES-256-GCM encryption:
+	// ciphertext is IND-CPA indistinguishable from random without per-packet crypto/rand syscalls.
 	plain := make([]byte, InnerHeaderSize+len(payload)+padLen)
 	plain[0] = channelMode
 	binary.BigEndian.PutUint16(plain[1:3], uint16(len(payload)))
 	copy(plain[3:3+len(payload)], payload)
-	if padLen > 0 {
-		_, _ = rand.Read(plain[3+len(payload):])
-	}
 
 	var nonce [12]byte
 	copy(nonce[0:4], c.txSalt[:])
@@ -429,8 +446,87 @@ func (c *GNSCodec) Open(packet []byte) ([]byte, byte, uint32, error) {
 	return plain[InnerHeaderSize : InnerHeaderSize+realLen], mode, senderConnID, nil
 }
 
-// BuildGNSRejectPacket returns a realistic Valve GameNetworkingSockets ConnectionClosed packet
-// when an unauthorized CS2 client or active prober sends a non-A2S handshake to our UDP port.
+// Valve SteamNetSockets UDP control message lead bytes.
+const (
+	ValveChallengeRequest = byte(0x20)
+	ValveConnectRequest   = byte(0x22)
+	ValveConnectionClosed = byte(0x24)
+	ValveHandshakeMinUDP  = 512
+)
+
+// IsValveHandshakeProbe returns true only for genuine Valve-sized (>=512B) 0x20/0x22 probes,
+// preventing UDP reflection amplification from short or malformed packets.
+func IsValveHandshakeProbe(pkt []byte) bool {
+	return len(pkt) >= ValveHandshakeMinUDP &&
+		(pkt[0] == ValveChallengeRequest || pkt[0] == ValveConnectRequest)
+}
+
+func extractValveConnID(incoming []byte) uint32 {
+	if len(incoming) < 8 || (incoming[0] != ValveChallengeRequest && incoming[0] != ValveConnectRequest) {
+		return 0
+	}
+	protoLen := int(binary.LittleEndian.Uint16(incoming[1:3]))
+	body := incoming[1:]
+	if protoLen > 0 && 3+protoLen <= len(incoming) {
+		body = incoming[3 : 3+protoLen]
+	}
+	for i := 0; i < len(body); {
+		tag := body[i]
+		i++
+		wireType := tag & 0x07
+		if tag == 0x0d && i+4 <= len(body) {
+			return binary.LittleEndian.Uint32(body[i : i+4])
+		}
+		switch wireType {
+		case 0:
+			for i < len(body) && (body[i]&0x80) != 0 {
+				i++
+			}
+			i++
+		case 1:
+			i += 8
+		case 2:
+			var length, shift uint
+			for i < len(body) && shift < 28 {
+				b := body[i]
+				i++
+				length |= uint(b&0x7f) << shift
+				if (b & 0x80) == 0 {
+					break
+				}
+				shift += 7
+			}
+			i += int(length)
+		case 5:
+			i += 4
+		default:
+			return 0
+		}
+	}
+	return 0
+}
+
+// RejectForPacket builds a 512-byte padded Valve GNS 0x24 ConnectionClosed frame
+// (reason_code = 1135 -> Server Full) echoing the probe's client connection_id.
+func RejectForPacket(incoming []byte) []byte {
+	toConnID := extractValveConnID(incoming)
+	reason := []byte("Server is full (20/20). VAC authentication required.")
+	proto := make([]byte, 0, 2+len(reason)+3+5+5)
+	proto = append(proto, 0x12, byte(len(reason)))
+	proto = append(proto, reason...)
+	proto = append(proto, 0x18, 0xef, 0x08) // reason_code = 1135
+	proto = append(proto, 0x25)
+	proto = binary.LittleEndian.AppendUint32(proto, toConnID)
+	proto = append(proto, 0x2d, 0, 0, 0, 0)
+
+	out := make([]byte, ValveHandshakeMinUDP)
+	out[0] = ValveConnectionClosed
+	binary.LittleEndian.PutUint16(out[1:3], uint16(len(proto)))
+	copy(out[3:], proto)
+	return out
+}
+
+// BuildGNSRejectPacket returns a legacy Valve GameNetworkingSockets ConnectionClosed packet.
 func BuildGNSRejectPacket(reason string) []byte {
 	if reason == "" {
 		reason = "Server is full (20/20). Please try again later."

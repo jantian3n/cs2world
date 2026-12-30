@@ -4,9 +4,10 @@ mod stream;
 
 pub use stream::MuxStream;
 
-use crate::config::{Node, ServerConfig};
+use crate::config::{Node, ServerConfig, WireMode};
 use cs2world_proto::{
-    a2s, gns,
+    a2s,
+    gns::{self, WireVersion},
     shaper::{Direction, Shaper},
 };
 use rand_core::{OsRng, RngCore};
@@ -21,6 +22,9 @@ use tokio::net::{lookup_host, UdpSocket};
 use tokio::sync::{mpsc, watch, Mutex};
 use tokio::time;
 use tokio_util::sync::CancellationToken;
+
+const HANDSHAKE_CACHE_TTL_SEC: i64 = 125;
+const HANDSHAKE_CACHE_MAX: usize = 8192;
 
 fn bad(e: impl std::fmt::Debug) -> io::Error {
     io::Error::new(
@@ -57,6 +61,13 @@ impl WireMeter {
         (self.tx.load(Relaxed), self.rx.load(Relaxed))
     }
 }
+
+enum DialOutcome {
+    Connected(Endpoint),
+    Rejected,
+    TimedOut,
+}
+
 pub struct TunnelClient {
     meter: Arc<WireMeter>,
     node: Node,
@@ -75,27 +86,33 @@ impl TunnelClient {
         })
     }
 
-    async fn dial(&self, addr: SocketAddr) -> io::Result<Endpoint> {
-        let bind = if addr.is_ipv4() {
-            "0.0.0.0:0"
-        } else {
-            "[::]:0"
-        };
-        let sock = Arc::new(udp(bind.parse().unwrap())?);
-        crate::platform_socket::bind_udp_interface(&sock)?;
-        let (req, hs) = gns::build_request(&self.node.psk, unix(), &mut OsRng).map_err(bad)?;
+    async fn dial_version(
+        &self,
+        sock: &Arc<UdpSocket>,
+        addr: SocketAddr,
+        version: WireVersion,
+        attempts: usize,
+        timeout_ms: u64,
+        break_on_reject: bool,
+    ) -> io::Result<DialOutcome> {
+        let (req, hs) = match version {
+            WireVersion::V2 => gns::build_request_v2(&self.node.psk, unix(), &mut OsRng),
+            WireVersion::V1 => gns::build_request(&self.node.psk, unix(), &mut OsRng),
+        }
+        .map_err(bad)?;
         let mut buf = [0u8; 2048];
         let mut rejected = false;
-        for _ in 0..3 {
-            self.meter.send(&sock, &req, addr).await?;
-            let packet = time::timeout(Duration::from_millis(1500), sock.recv_from(&mut buf)).await;
+        for _ in 0..attempts {
+            self.meter.send(sock, &req, addr).await?;
+            let packet =
+                time::timeout(Duration::from_millis(timeout_ms), sock.recv_from(&mut buf)).await;
             match packet {
                 Ok(Ok((n, peer))) if peer == addr => {
                     self.meter.received(n);
                     if let Ok(codec) = hs.complete(&buf[..n]) {
-                        return Session::client(
+                        return Ok(DialOutcome::Connected(Session::client(
                             Params {
-                                socket: sock,
+                                socket: Arc::clone(sock),
                                 meter: self.meter.clone(),
                                 addr,
                                 codec,
@@ -104,14 +121,74 @@ impl TunnelClient {
                                 stop: self.stop.child_token(),
                             },
                             OsRng.next_u32(),
-                        );
+                        )?));
                     }
-                    rejected |= n > 0
+                    if n > 0
                         && (buf[0] == gns::CONNECTION_CLOSED
-                            || buf[0] == gns::VALVE_CONNECTION_CLOSED);
+                            || buf[0] == gns::VALVE_CONNECTION_CLOSED)
+                    {
+                        rejected = true;
+                        if break_on_reject {
+                            break;
+                        }
+                    }
                 }
                 Ok(Err(e)) if !transient(&e) => return Err(e),
                 _ => {}
+            }
+        }
+        Ok(if rejected {
+            DialOutcome::Rejected
+        } else {
+            DialOutcome::TimedOut
+        })
+    }
+
+    async fn dial(&self, addr: SocketAddr) -> io::Result<Endpoint> {
+        let bind = if addr.is_ipv4() {
+            "0.0.0.0:0"
+        } else {
+            "[::]:0"
+        };
+        let sock = Arc::new(udp(bind.parse().unwrap())?);
+        crate::platform_socket::bind_udp_interface(&sock)?;
+        let mut rejected = false;
+        match self.node.wire_version {
+            WireMode::V2 => match self
+                .dial_version(&sock, addr, WireVersion::V2, 3, 1500, false)
+                .await?
+            {
+                DialOutcome::Connected(ep) => return Ok(ep),
+                DialOutcome::Rejected => rejected = true,
+                DialOutcome::TimedOut => {}
+            },
+            WireMode::V1 => match self
+                .dial_version(&sock, addr, WireVersion::V1, 3, 1500, false)
+                .await?
+            {
+                DialOutcome::Connected(ep) => return Ok(ep),
+                DialOutcome::Rejected => rejected = true,
+                DialOutcome::TimedOut => {}
+            },
+            WireMode::Auto => {
+                // Prefer Valve-aligned Wire v2 (3 retries for silent-endpoint consistency & loss tolerance);
+                // immediately fall back to Wire v1 on legacy rejection or after v2 attempts expire.
+                match self
+                    .dial_version(&sock, addr, WireVersion::V2, 3, 600, true)
+                    .await?
+                {
+                    DialOutcome::Connected(ep) => return Ok(ep),
+                    DialOutcome::Rejected => rejected = true,
+                    DialOutcome::TimedOut => {}
+                }
+                match self
+                    .dial_version(&sock, addr, WireVersion::V1, 2, 1000, false)
+                    .await?
+                {
+                    DialOutcome::Connected(ep) => return Ok(ep),
+                    DialOutcome::Rejected => rejected = true,
+                    DialOutcome::TimedOut => {}
+                }
             }
         }
         Err(if rejected {
@@ -226,6 +303,37 @@ impl Drop for TunnelListener {
     }
 }
 
+struct CachedHandshake {
+    seen_unix: i64,
+    origin: SocketAddr,
+    reply: Vec<u8>,
+    retries_left: u8,
+}
+
+fn route_data<'a>(
+    pkt: &[u8],
+    peers: &'a HashMap<u32, Peer>,
+    v2_mask_key: &[u8; 32],
+    allow_v1: bool,
+    allow_v2: bool,
+) -> Option<&'a Peer> {
+    if allow_v2 {
+        if let Some(id) = gns::extract_conn_id_v2(pkt, v2_mask_key) {
+            if let Some(peer) = peers.get(&id).filter(|p| p.version == WireVersion::V2) {
+                return Some(peer);
+            }
+        }
+    }
+    if allow_v1 {
+        if let Some(id) = gns::extract_conn_id(pkt) {
+            if let Some(peer) = peers.get(&id).filter(|p| p.version == WireVersion::V1) {
+                return Some(peer);
+            }
+        }
+    }
+    None
+}
+
 async fn serve(
     socket: Arc<UdpSocket>,
     mut config_rx: watch::Receiver<ServerConfig>,
@@ -234,8 +342,11 @@ async fn serve(
     meter: Arc<WireMeter>,
 ) {
     let mut config = config_rx.borrow_and_update().clone();
+    let mut v2_mask_key = gns::header_mask_key(&config.psk);
     let mut responder = a2s::Responder::new(config.a2s.clone(), now_ms(), local_hour(), &mut OsRng);
     let mut peers: HashMap<u32, Peer> = HashMap::new();
+    // Deduplicates valid handshakes over the +/-60s replay window (idempotent retry cache).
+    let mut seen_handshakes: HashMap<[u8; 32], CachedHandshake> = HashMap::new();
     let mut cleanup = time::interval(Duration::from_secs(60));
     let mut buf = [0u8; 2048];
     loop {
@@ -243,29 +354,56 @@ async fn serve(
             _=stop.cancelled()=>break,
             changed=config_rx.changed()=>{
                 if changed.is_err(){break;}
-                config=config_rx.borrow_and_update().clone();
-                responder=a2s::Responder::new(config.a2s.clone(),now_ms(),local_hour(),&mut OsRng);
+                let next = config_rx.borrow_and_update().clone();
+                if next.psk != config.psk {
+                    seen_handshakes.clear();
+                }
+                v2_mask_key = gns::header_mask_key(&next.psk);
+                config = next;
+                responder = a2s::Responder::new(config.a2s.clone(), now_ms(), local_hour(), &mut OsRng);
                 continue;
             }
-            _=cleanup.tick()=>{peers.retain(|_,p|!p.stop.is_cancelled());continue;}
+            _=cleanup.tick()=>{
+                peers.retain(|_, p| !p.stop.is_cancelled());
+                let now_u = unix();
+                seen_handshakes.retain(|_, entry| now_u.saturating_sub(entry.seen_unix) <= HANDSHAKE_CACHE_TTL_SEC);
+                continue;
+            }
             read=socket.recv_from(&mut buf)=>match read{
                 Ok(val)=>val,Err(e) if transient(&e)=>continue,Err(_)=>break
             }
         };
         meter.received(n);
         let pkt = &buf[..n];
+        let allow_v1 = !matches!(config.wire_version, WireMode::V2);
+        let allow_v2 = !matches!(config.wire_version, WireMode::V1);
+
         if a2s::is_query(pkt) {
             if let Some(reply) = responder.handle(pkt, now_ms(), local_hour(), &mut OsRng) {
                 let _ = meter.send(&socket, &reply, addr).await;
             }
-        } else if pkt.first() == Some(&1) && n >= 61 {
+            continue;
+        }
+
+        let now_u = unix();
+        if let Ok(verified) = gns::verify_request(pkt, &config.psk, now_u, allow_v1, allow_v2) {
+            let pub_key = verified.client_pub();
+            if let Some(entry) = seen_handshakes.get_mut(&pub_key) {
+                if now_u.saturating_sub(entry.seen_unix) <= HANDSHAKE_CACHE_TTL_SEC {
+                    // Allow up to 2 idempotent ConnectOK resends for the original client endpoint
+                    // if the initial UDP reply was dropped, without creating duplicate sessions.
+                    if entry.origin == addr && entry.retries_left > 0 {
+                        entry.retries_left -= 1;
+                        let _ = meter.send(&socket, &entry.reply, addr).await;
+                    }
+                    continue;
+                }
+            }
             if peers.len() >= 4096 {
                 peers.retain(|_, p| !p.stop.is_cancelled());
             }
             if peers.len() < 4096 {
-                if let Ok((reply, codec)) =
-                    gns::accept_request(pkt, &config.psk, unix(), &mut OsRng)
-                {
+                if let Ok((reply, codec)) = gns::finish_accept(&verified, &config.psk, &mut OsRng) {
                     let id = codec.conn_id();
                     if peers.contains_key(&id) {
                         continue;
@@ -283,17 +421,37 @@ async fn serve(
                         send.clone(),
                     );
                     peers.insert(id, peer);
+                    if seen_handshakes.len() >= HANDSHAKE_CACHE_MAX {
+                        seen_handshakes.retain(|_, entry| {
+                            now_u.saturating_sub(entry.seen_unix) <= HANDSHAKE_CACHE_TTL_SEC
+                        });
+                    }
+                    if seen_handshakes.len() < HANDSHAKE_CACHE_MAX {
+                        seen_handshakes.insert(
+                            pub_key,
+                            CachedHandshake {
+                                seen_unix: now_u,
+                                origin: addr,
+                                reply: reply.clone(),
+                                retries_left: 2,
+                            },
+                        );
+                    }
                     let _ = meter.send(&socket, &reply, addr).await;
-                    continue;
                 }
             }
-            let _ = meter.send(&socket, &gns::reject_for_packet(pkt), addr).await;
-        } else if let Some(peer) = gns::extract_conn_id(pkt).and_then(|id| peers.get(&id)) {
+            continue;
+        }
+
+        if let Some(peer) = route_data(pkt, &peers, &v2_mask_key, allow_v1, allow_v2) {
             // A full session queue acts like a dropped UDP datagram; KCP retransmits.
             let _ = peer.wire.try_send((pkt.to_vec(), addr));
-        } else {
+        } else if gns::is_valve_handshake_probe(pkt) {
+            // Only reply 512B 0x24 ConnectionClosed to genuine Valve-sized (>=512B) 0x20/0x22
+            // handshake probes so amplification ratio is strictly <= 1.0x.
             let _ = meter.send(&socket, &gns::reject_for_packet(pkt), addr).await;
         }
+        // All other unauthenticated / short / malformed packets are silently dropped.
     }
     stop.cancel();
 }

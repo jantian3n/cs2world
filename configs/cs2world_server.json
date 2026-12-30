@@ -10,6 +10,7 @@
       "listen": "0.0.0.0",
       "listen_port": 27015,
       "psk": "change-me-to-a-strong-random-key-2026",
+      "wire_version": "auto",
       "kcp": {
         "data_shards": 10,
         "parity_shards": 3,
@@ -18,7 +19,7 @@
         "rcv_wnd": 1024
       },
       "a2s": {
-        "server_name": "[Asia/HK] CS2 5v5 Competitive Practice #3 | 128Tick",
+        "server_name": "[Asia/HK] CS2 5v5 Competitive Practice #3 | Sub-Tick",
         "maps": [
           "de_mirage",
           "de_inferno",
@@ -34,8 +35,8 @@
         "enabled": true,
         "tick_rate_hz": 64,
         "idle_sleep_seconds": 600,
-        "combat_mean_bytes": 240,
-        "fastdl_chunk_size": 1248
+        "combat_mean_bytes": 720,
+        "fastdl_chunk_size": 1257
       }
     }
   ],

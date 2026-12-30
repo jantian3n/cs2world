@@ -909,6 +909,7 @@ unsafe extern "system" fn add_dlg_proc(
                         server,
                         server_port: port,
                         psk,
+                        wire_version: 0,
                         kcp: KcpConfig { data_shards: ds, parity_shards: ps, ..KcpConfig::default() },
                         shaper: ShaperConfig { enabled: shaper_on, ..ShaperConfig::default() },
                         last_a2s: None,

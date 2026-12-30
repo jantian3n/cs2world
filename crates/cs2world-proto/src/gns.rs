@@ -1,4 +1,5 @@
-//! CS2World v0.0.1 authenticated datagrams. All clock and entropy inputs come from the caller.
+//! CS2World authenticated datagrams (Wire v2 Valve-aligned + Wire v1 legacy compatibility).
+//! All clock and entropy inputs come from the caller.
 use aes_gcm::{aead::AeadInPlace, Aes256Gcm, KeyInit, Nonce};
 use alloc::{vec, vec::Vec};
 use core::fmt;
@@ -13,6 +14,7 @@ pub const CONNECT_REQUEST: u8 = 0x01;
 pub const CONNECTION_CLOSED: u8 = 0x02;
 pub const CONNECT_OK: u8 = 0x03;
 pub const DATA: u8 = 0x82;
+pub const DATA_ALT: u8 = 0x83;
 /// Real Valve GameNetworkingSockets (SteamNetSockets) UDP message lead bytes.
 pub const VALVE_CHALLENGE_REQUEST: u8 = 0x20;
 pub const VALVE_CHALLENGE_REPLY: u8 = 0x21;
@@ -20,12 +22,25 @@ pub const VALVE_CONNECT_REQUEST: u8 = 0x22;
 pub const VALVE_CONNECT_OK: u8 = 0x23;
 pub const VALVE_CONNECTION_CLOSED: u8 = 0x24;
 pub const VALVE_NO_CONNECTION: u8 = 0x25;
+/// Real CS2 Valve GNS minimum UDP handshake datagram size (anti-amplification floor).
+pub const VALVE_HANDSHAKE_MIN_UDP: usize = 512;
 /// Real CS2 Valve SDR empirical UDP payload ceiling observed in live match captures.
 pub const VALVE_SDR_MAX_UDP: usize = 1257;
 pub const IDLE: u8 = 0;
 pub const COMBAT: u8 = 1;
 pub const FAST_DL: u8 = 2;
 pub const OVERHEAD: usize = 28;
+pub const REPLAY_WINDOW_SIZE: usize = 2048;
+
+const REPLAY_WORDS: usize = REPLAY_WINDOW_SIZE / 64;
+const V2_REQ_MIN_BODY: usize = 16 + 44 + 16; // salt(16) + masked(tmp_id + pub + ts)(44) + mac(16)
+const V2_OK_MIN_BODY: usize = 16 + 36 + 16; // salt(16) + masked(conn_id + pub)(36) + mac(16)
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WireVersion {
+    V1,
+    V2,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Error {
@@ -65,6 +80,25 @@ fn labelled_key(label: &[u8], psk: &[u8]) -> Zeroizing<Vec<u8>> {
     k
 }
 
+fn expand_mask(label: &[u8], psk: &[u8], salt: &[u8; 16], out: &mut [u8]) {
+    let key = labelled_key(label, psk);
+    let mut counter = 1u8;
+    for chunk in out.chunks_mut(32) {
+        let block = hmac(&key, &[salt, &[counter]]);
+        chunk.copy_from_slice(&block[..chunk.len()]);
+        counter = counter.wrapping_add(1);
+    }
+}
+
+/// Derive the PSK-bound header obfuscation key used by Wire v2 data datagrams.
+pub fn header_mask_key(psk: &str) -> [u8; 32] {
+    header_mask_key_bytes(psk.as_bytes())
+}
+
+fn header_mask_key_bytes(psk: &[u8]) -> [u8; 32] {
+    hmac(&labelled_key(b"cs2world-v2-hdr-mask:", psk), &[b"mask-key"])
+}
+
 fn random(rng: &mut impl CryptoRngCore, buf: &mut [u8]) -> Result<(), Error> {
     rng.try_fill_bytes(buf).map_err(|_| Error::Entropy)
 }
@@ -79,12 +113,31 @@ fn word4(bytes: &[u8]) -> [u8; 4] {
     bytes.try_into().expect("four-byte field")
 }
 
+/// Authenticated handshake metadata extracted prior to ECDH so the server can
+/// deduplicate replayed handshakes within the +/-60s window before allocating state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VerifiedRequest {
+    version: WireVersion,
+    tmp_id: [u8; 4],
+    client_pub: [u8; 32],
+}
+impl VerifiedRequest {
+    pub fn version(&self) -> WireVersion {
+        self.version
+    }
+    pub fn client_pub(&self) -> [u8; 32] {
+        self.client_pub
+    }
+}
+
 pub struct ClientHandshake {
+    version: WireVersion,
     private: StaticSecret,
     tmp_id: [u8; 4],
     psk: Zeroizing<Vec<u8>>,
 }
 
+/// Build a legacy Wire v1 (`0x01`, 148B) handshake request for Go v0.0.1 / v0.2.x interop.
 pub fn build_request(
     psk: &str,
     unix: i64,
@@ -103,6 +156,7 @@ pub fn build_request(
     req[45..61].copy_from_slice(&mac[..16]);
     random(rng, &mut req[61..])?;
     let state = ClientHandshake {
+        version: WireVersion::V1,
         private,
         tmp_id: word4(&req[1..5]),
         psk: Zeroizing::new(psk.as_bytes().to_vec()),
@@ -110,12 +164,54 @@ pub fn build_request(
     Ok((req, state))
 }
 
-pub fn accept_request(
-    req: &[u8],
+/// Build a Wire v2 Valve-aligned (`0x22`, 512B padded) handshake request.
+/// All handshake metadata including the Unix timestamp is masked using a fresh 16B salt + PSK.
+pub fn build_request_v2(
     psk: &str,
     unix: i64,
     rng: &mut impl CryptoRngCore,
-) -> Result<(Vec<u8>, Codec), Error> {
+) -> Result<(Vec<u8>, ClientHandshake), Error> {
+    let private = private_key(rng)?;
+    let mut tmp_id = [0u8; 4];
+    random(rng, &mut tmp_id)?;
+    let mut salt = [0u8; 16];
+    random(rng, &mut salt)?;
+    let mut jitter = [0u8; 1];
+    random(rng, &mut jitter)?;
+    let body_len = 80 + (usize::from(jitter[0]) % 97); // 80..=176 bytes inside 512B Valve envelope
+
+    let mut req = vec![0u8; VALVE_HANDSHAKE_MIN_UDP];
+    req[0] = VALVE_CONNECT_REQUEST;
+    req[1..3].copy_from_slice(&(body_len as u16).to_le_bytes());
+    req[3..19].copy_from_slice(&salt);
+
+    let mut inner = [0u8; 44];
+    inner[..4].copy_from_slice(&tmp_id);
+    inner[4..36].copy_from_slice(PublicKey::from(&private).as_bytes());
+    inner[36..44].copy_from_slice(&unix.to_be_bytes());
+    let mut mask = [0u8; 44];
+    expand_mask(b"cs2world-v2-hs-req-mask:", psk.as_bytes(), &salt, &mut mask);
+    for i in 0..44 {
+        req[19 + i] = inner[i] ^ mask[i];
+    }
+
+    let mac = hmac(
+        &labelled_key(b"cs2world-v2-hs-req:", psk.as_bytes()),
+        &[&req[..63]],
+    );
+    req[63..79].copy_from_slice(&mac[..16]);
+    random(rng, &mut req[79..3 + body_len])?;
+
+    let state = ClientHandshake {
+        version: WireVersion::V2,
+        private,
+        tmp_id,
+        psk: Zeroizing::new(psk.as_bytes().to_vec()),
+    };
+    Ok((req, state))
+}
+
+pub fn verify_request_v1(req: &[u8], psk: &str, unix: i64) -> Result<VerifiedRequest, Error> {
     if req.len() < 61 || req[0] != CONNECT_REQUEST {
         return Err(Error::Handshake);
     }
@@ -130,54 +226,224 @@ pub fn accept_request(
     if unix.abs_diff(timestamp) > 60 {
         return Err(Error::Handshake);
     }
-    let client_pub = PublicKey::from(<[u8; 32]>::try_from(&req[5..37]).expect("public key"));
+    Ok(VerifiedRequest {
+        version: WireVersion::V1,
+        tmp_id: word4(&req[1..5]),
+        client_pub: req[5..37].try_into().expect("public key"),
+    })
+}
+
+pub fn verify_request_v2(req: &[u8], psk: &str, unix: i64) -> Result<VerifiedRequest, Error> {
+    if req.len() < VALVE_HANDSHAKE_MIN_UDP || req[0] != VALVE_CONNECT_REQUEST {
+        return Err(Error::Handshake);
+    }
+    let body_len = u16::from_le_bytes([req[1], req[2]]) as usize;
+    if body_len < V2_REQ_MIN_BODY || 3 + body_len > req.len() {
+        return Err(Error::Handshake);
+    }
+    let mac = hmac(
+        &labelled_key(b"cs2world-v2-hs-req:", psk.as_bytes()),
+        &[&req[..63]],
+    );
+    if !bool::from(mac[..16].ct_eq(&req[63..79])) {
+        return Err(Error::Handshake);
+    }
+    let salt: [u8; 16] = req[3..19].try_into().expect("salt");
+    let mut mask = [0u8; 44];
+    expand_mask(b"cs2world-v2-hs-req-mask:", psk.as_bytes(), &salt, &mut mask);
+    let mut inner = [0u8; 44];
+    for i in 0..44 {
+        inner[i] = req[19 + i] ^ mask[i];
+    }
+    let timestamp = i64::from_be_bytes(inner[36..44].try_into().expect("timestamp"));
+    if unix.abs_diff(timestamp) > 60 {
+        return Err(Error::Handshake);
+    }
+    Ok(VerifiedRequest {
+        version: WireVersion::V2,
+        tmp_id: word4(&inner[..4]),
+        client_pub: inner[4..36].try_into().expect("public key"),
+    })
+}
+
+pub fn verify_request(
+    req: &[u8],
+    psk: &str,
+    unix: i64,
+    allow_v1: bool,
+    allow_v2: bool,
+) -> Result<VerifiedRequest, Error> {
+    match req.first().copied() {
+        Some(VALVE_CONNECT_REQUEST) if allow_v2 => verify_request_v2(req, psk, unix),
+        Some(CONNECT_REQUEST) if allow_v1 => verify_request_v1(req, psk, unix),
+        _ => Err(Error::Handshake),
+    }
+}
+
+pub fn finish_accept(
+    verified: &VerifiedRequest,
+    psk: &str,
+    rng: &mut impl CryptoRngCore,
+) -> Result<(Vec<u8>, Codec), Error> {
+    let client_pub = PublicKey::from(verified.client_pub);
     let private = private_key(rng)?;
     let server_pub = PublicKey::from(&private);
-    let mut resp = vec![0; 92];
-    resp[0] = CONNECT_OK;
-    random(rng, &mut resp[1..5])?;
-    let id = u32::from_le_bytes(word4(&resp[1..5])).max(1);
-    resp[1..5].copy_from_slice(&id.to_le_bytes());
-    resp[5..37].copy_from_slice(server_pub.as_bytes());
-    let mac = hmac(
-        &labelled_key(b"cs2world-hs-ok:", psk.as_bytes()),
-        &[&resp[..37], &req[1..5], client_pub.as_bytes()],
-    );
-    resp[37..53].copy_from_slice(&mac[..16]);
-    let codec = Codec::derive(&private, &client_pub, psk.as_bytes(), id, true)?;
-    random(rng, &mut resp[53..])?;
-    Ok((resp, codec))
+    let mut id_bytes = [0u8; 4];
+    random(rng, &mut id_bytes)?;
+    let id = u32::from_le_bytes(id_bytes).max(1);
+
+    match verified.version {
+        WireVersion::V1 => {
+            let mut resp = vec![0; 92];
+            resp[0] = CONNECT_OK;
+            resp[1..5].copy_from_slice(&id.to_le_bytes());
+            resp[5..37].copy_from_slice(server_pub.as_bytes());
+            let mac = hmac(
+                &labelled_key(b"cs2world-hs-ok:", psk.as_bytes()),
+                &[&resp[..37], &verified.tmp_id, client_pub.as_bytes()],
+            );
+            resp[37..53].copy_from_slice(&mac[..16]);
+            let codec = Codec::derive(
+                &private,
+                &client_pub,
+                psk.as_bytes(),
+                id,
+                true,
+                WireVersion::V1,
+            )?;
+            random(rng, &mut resp[53..])?;
+            Ok((resp, codec))
+        }
+        WireVersion::V2 => {
+            let codec = Codec::derive(
+                &private,
+                &client_pub,
+                psk.as_bytes(),
+                id,
+                true,
+                WireVersion::V2,
+            )?;
+            let mut salt = [0u8; 16];
+            random(rng, &mut salt)?;
+            let mut jitter = [0u8; 1];
+            random(rng, &mut jitter)?;
+            let body_len = 72 + (usize::from(jitter[0]) % 81); // 72..=152 bytes inside 512B envelope
+
+            let mut resp = vec![0u8; VALVE_HANDSHAKE_MIN_UDP];
+            resp[0] = VALVE_CONNECT_OK;
+            resp[1..3].copy_from_slice(&(body_len as u16).to_le_bytes());
+            resp[3..19].copy_from_slice(&salt);
+
+            let mut inner = [0u8; 36];
+            inner[..4].copy_from_slice(&id.to_le_bytes());
+            inner[4..36].copy_from_slice(server_pub.as_bytes());
+            let mut mask = [0u8; 36];
+            expand_mask(b"cs2world-v2-hs-ok-mask:", psk.as_bytes(), &salt, &mut mask);
+            for i in 0..36 {
+                resp[19 + i] = inner[i] ^ mask[i];
+            }
+
+            let mac = hmac(
+                &labelled_key(b"cs2world-v2-hs-ok:", psk.as_bytes()),
+                &[&resp[..55], &verified.tmp_id, client_pub.as_bytes()],
+            );
+            resp[55..71].copy_from_slice(&mac[..16]);
+            random(rng, &mut resp[71..3 + body_len])?;
+            Ok((resp, codec))
+        }
+    }
+}
+
+pub fn accept_request(
+    req: &[u8],
+    psk: &str,
+    unix: i64,
+    rng: &mut impl CryptoRngCore,
+) -> Result<(Vec<u8>, Codec), Error> {
+    let verified = verify_request_v1(req, psk, unix)?;
+    finish_accept(&verified, psk, rng)
+}
+
+pub fn accept_request_v2(
+    req: &[u8],
+    psk: &str,
+    unix: i64,
+    rng: &mut impl CryptoRngCore,
+) -> Result<(Vec<u8>, Codec), Error> {
+    let verified = verify_request_v2(req, psk, unix)?;
+    finish_accept(&verified, psk, rng)
 }
 
 impl ClientHandshake {
     /// The caller retains this state until a valid response arrives or all retries expire.
     pub fn complete(&self, response: &[u8]) -> Result<Codec, Error> {
-        if response.len() < 53 || response[0] != CONNECT_OK {
-            return Err(Error::Handshake);
-        }
         let client_pub = PublicKey::from(&self.private);
-        let mac = hmac(
-            &labelled_key(b"cs2world-hs-ok:", &self.psk),
-            &[&response[..37], &self.tmp_id, client_pub.as_bytes()],
-        );
-        if !bool::from(mac[..16].ct_eq(&response[37..53])) {
-            return Err(Error::Handshake);
+        match self.version {
+            WireVersion::V1 => {
+                if response.len() < 53 || response[0] != CONNECT_OK {
+                    return Err(Error::Handshake);
+                }
+                let mac = hmac(
+                    &labelled_key(b"cs2world-hs-ok:", &self.psk),
+                    &[&response[..37], &self.tmp_id, client_pub.as_bytes()],
+                );
+                if !bool::from(mac[..16].ct_eq(&response[37..53])) {
+                    return Err(Error::Handshake);
+                }
+                let other =
+                    PublicKey::from(<[u8; 32]>::try_from(&response[5..37]).expect("public key"));
+                Codec::derive(
+                    &self.private,
+                    &other,
+                    &self.psk,
+                    u32::from_le_bytes(word4(&response[1..5])),
+                    false,
+                    WireVersion::V1,
+                )
+            }
+            WireVersion::V2 => {
+                if response.len() < VALVE_HANDSHAKE_MIN_UDP || response[0] != VALVE_CONNECT_OK {
+                    return Err(Error::Handshake);
+                }
+                let body_len = u16::from_le_bytes([response[1], response[2]]) as usize;
+                if body_len < V2_OK_MIN_BODY || 3 + body_len > response.len() {
+                    return Err(Error::Handshake);
+                }
+                let mac = hmac(
+                    &labelled_key(b"cs2world-v2-hs-ok:", &self.psk),
+                    &[&response[..55], &self.tmp_id, client_pub.as_bytes()],
+                );
+                if !bool::from(mac[..16].ct_eq(&response[55..71])) {
+                    return Err(Error::Handshake);
+                }
+                let salt: [u8; 16] = response[3..19].try_into().expect("salt");
+                let mut mask = [0u8; 36];
+                expand_mask(b"cs2world-v2-hs-ok-mask:", &self.psk, &salt, &mut mask);
+                let mut inner = [0u8; 36];
+                for i in 0..36 {
+                    inner[i] = response[19 + i] ^ mask[i];
+                }
+                let id = u32::from_le_bytes(word4(&inner[..4]));
+                let other =
+                    PublicKey::from(<[u8; 32]>::try_from(&inner[4..36]).expect("public key"));
+                Codec::derive(&self.private, &other, &self.psk, id, false, WireVersion::V2)
+            }
         }
-        let other = PublicKey::from(<[u8; 32]>::try_from(&response[5..37]).expect("public key"));
-        Codec::derive(
-            &self.private,
-            &other,
-            &self.psk,
-            u32::from_le_bytes(word4(&response[1..5])),
-            false,
-        )
     }
 }
 
-#[derive(Default)]
+/// 2048-bit sliding anti-replay window (WireGuard / RFC 6479 grade).
 struct ReplayWindow {
     highest: u32,
-    bitmap: u64,
+    bitmap: [u64; REPLAY_WORDS],
+}
+impl Default for ReplayWindow {
+    fn default() -> Self {
+        Self {
+            highest: 0,
+            bitmap: [0; REPLAY_WORDS],
+        }
+    }
 }
 impl ReplayWindow {
     fn accept(&mut self, seq: u32) -> bool {
@@ -185,20 +451,43 @@ impl ReplayWindow {
             return false;
         }
         if seq > self.highest {
-            self.bitmap = self.bitmap.checked_shl(seq - self.highest).unwrap_or(0) | 1;
+            let diff = (seq - self.highest) as usize;
+            if diff >= REPLAY_WINDOW_SIZE {
+                self.bitmap = [0; REPLAY_WORDS];
+                self.bitmap[0] = 1;
+            } else {
+                let word_shift = diff / 64;
+                let bit_shift = diff % 64;
+                for i in (0..REPLAY_WORDS).rev() {
+                    let mut val = if i >= word_shift {
+                        self.bitmap[i - word_shift] << bit_shift
+                    } else {
+                        0
+                    };
+                    if bit_shift != 0 && i > word_shift {
+                        val |= self.bitmap[i - word_shift - 1] >> (64 - bit_shift);
+                    }
+                    self.bitmap[i] = val;
+                }
+                self.bitmap[0] |= 1;
+            }
             self.highest = seq;
             return true;
         }
-        let Some(mask) = 1u64.checked_shl(self.highest - seq) else {
-            return false;
-        };
-        if self.bitmap & mask != 0 {
+        let diff = (self.highest - seq) as usize;
+        if diff >= REPLAY_WINDOW_SIZE {
             return false;
         }
-        self.bitmap |= mask;
+        let word = diff / 64;
+        let mask = 1u64 << (diff % 64);
+        if self.bitmap[word] & mask != 0 {
+            return false;
+        }
+        self.bitmap[word] |= mask;
         true
     }
 }
+
 pub struct Codec {
     cipher: Aes256Gcm,
     id: u32,
@@ -206,6 +495,8 @@ pub struct Codec {
     rx: [u8; 4],
     seq: u32,
     replay: ReplayWindow,
+    version: WireVersion,
+    hdr_mask_key: Option<Zeroizing<[u8; 32]>>,
 }
 impl Codec {
     fn derive(
@@ -214,6 +505,7 @@ impl Codec {
         psk: &[u8],
         id: u32,
         server: bool,
+        version: WireVersion,
     ) -> Result<Self, Error> {
         let shared = private.diffie_hellman(other);
         if !shared.was_contributory() {
@@ -221,19 +513,35 @@ impl Codec {
         }
         let own = PublicKey::from(private);
         let (client_pub, server_pub) = if server { (other, &own) } else { (&own, other) };
-        let prk = Zeroizing::new(hmac(
-            &labelled_key(b"cs2world-pfs-v0.0.1:", psk),
-            &[
-                shared.as_bytes(),
-                client_pub.as_bytes(),
-                server_pub.as_bytes(),
-            ],
-        ));
+        let id_le = id.to_le_bytes();
+        let prk = Zeroizing::new(match version {
+            WireVersion::V1 => hmac(
+                &labelled_key(b"cs2world-pfs-v0.0.1:", psk),
+                &[
+                    shared.as_bytes(),
+                    client_pub.as_bytes(),
+                    server_pub.as_bytes(),
+                ],
+            ),
+            WireVersion::V2 => hmac(
+                &labelled_key(b"cs2world-pfs-v2:", psk),
+                &[
+                    shared.as_bytes(),
+                    client_pub.as_bytes(),
+                    server_pub.as_bytes(),
+                    &id_le,
+                ],
+            ),
+        });
         let aes_key = Zeroizing::new(hmac(prk.as_ref(), &[b"aes-256-gcm-key"]));
         let cipher = Aes256Gcm::new_from_slice(aes_key.as_ref()).expect("32 byte AES key");
         let c2s = word4(&hmac(prk.as_ref(), &[b"c2s-nonce-salt"])[..4]);
         let s2c = word4(&hmac(prk.as_ref(), &[b"s2c-nonce-salt"])[..4]);
         let (tx, rx) = if server { (s2c, c2s) } else { (c2s, s2c) };
+        let hdr_mask_key = match version {
+            WireVersion::V1 => None,
+            WireVersion::V2 => Some(Zeroizing::new(header_mask_key_bytes(psk))),
+        };
         Ok(Self {
             cipher,
             id,
@@ -241,17 +549,22 @@ impl Codec {
             rx,
             seq: 0,
             replay: ReplayWindow::default(),
+            version,
+            hdr_mask_key,
         })
     }
     pub fn conn_id(&self) -> u32 {
         self.id
+    }
+    pub fn wire_version(&self) -> WireVersion {
+        self.version
     }
     pub fn seal(
         &mut self,
         payload: &[u8],
         mode: u8,
         target: usize,
-        rng: &mut impl CryptoRngCore,
+        _rng: &mut impl CryptoRngCore,
     ) -> Result<Vec<u8>, Error> {
         let real = u16::try_from(payload.len()).map_err(|_| Error::Length)?;
         let min = OVERHEAD + payload.len();
@@ -264,6 +577,8 @@ impl Codec {
             return Err(Error::Length);
         }
         let seq = self.seq.checked_add(1).ok_or(Error::SequenceExhausted)?;
+        // Plaintext padding stays zero-filled before AES-256-GCM encryption: ciphertext is
+        // IND-CPA indistinguishable from uniform random bytes without per-packet RNG syscalls.
         let mut wire = vec![0; total - 16];
         let (head, body) = wire.split_at_mut(9);
         head[0] = DATA;
@@ -272,9 +587,6 @@ impl Codec {
         body[0] = mode;
         body[1..3].copy_from_slice(&real.to_be_bytes());
         body[3..3 + payload.len()].copy_from_slice(payload);
-        if 3 + payload.len() < body.len() {
-            random(rng, &mut body[3 + payload.len()..])?;
-        }
         let nonce = nonce(self.tx, head);
         self.seq = seq;
         let tag = self
@@ -282,20 +594,45 @@ impl Codec {
             .encrypt_in_place_detached(Nonce::from_slice(&nonce), head, body)
             .map_err(|_| Error::Authentication)?;
         wire.extend_from_slice(&tag);
+        if let Some(mask_key) = &self.hdr_mask_key {
+            let mask = hmac(mask_key.as_ref(), &[tag.as_slice()]);
+            wire[0] = DATA | (mask[8] & 1);
+            for i in 0..8 {
+                wire[1 + i] ^= mask[i];
+            }
+        }
         Ok(wire)
     }
     pub fn open(&mut self, wire: &[u8]) -> Result<(u8, Vec<u8>), Error> {
         if wire.len() < OVERHEAD {
             return Err(Error::Length);
         }
-        if extract_conn_id(wire) != Some(self.id) {
+        let mut head = [0u8; 9];
+        if let Some(mask_key) = &self.hdr_mask_key {
+            if wire[0] != DATA && wire[0] != DATA_ALT {
+                return Err(Error::Authentication);
+            }
+            let mask = hmac(mask_key.as_ref(), &[&wire[wire.len() - 16..]]);
+            if wire[0] != (DATA | (mask[8] & 1)) {
+                return Err(Error::Authentication);
+            }
+            head[0] = DATA;
+            for i in 0..8 {
+                head[1 + i] = wire[1 + i] ^ mask[i];
+            }
+        } else {
+            if wire[0] != DATA {
+                return Err(Error::Authentication);
+            }
+            head.copy_from_slice(&wire[..9]);
+        }
+        if u32::from_le_bytes(word4(&head[1..5])) != self.id {
             return Err(Error::Authentication);
         }
-        let head = &wire[..9];
-        let nonce = nonce(self.rx, head);
+        let nonce = nonce(self.rx, &head);
         let mut body = wire[9..].to_vec();
         self.cipher
-            .decrypt_in_place(Nonce::from_slice(&nonce), head, &mut body)
+            .decrypt_in_place(Nonce::from_slice(&nonce), &head, &mut body)
             .map_err(|_| Error::Authentication)?;
         let seq = u32::from_be_bytes(word4(&head[5..9]));
         if !self.replay.accept(seq) {
@@ -324,10 +661,36 @@ pub fn extract_conn_id(packet: &[u8]) -> Option<u32> {
     }
     Some(u32::from_le_bytes(word4(&packet[1..5])))
 }
+
+pub fn extract_conn_id_v2(packet: &[u8], mask_key: &[u8; 32]) -> Option<u32> {
+    if packet.len() < OVERHEAD || (packet[0] != DATA && packet[0] != DATA_ALT) {
+        return None;
+    }
+    let mask = hmac(mask_key, &[&packet[packet.len() - 16..]]);
+    if packet[0] != (DATA | (mask[8] & 1)) {
+        return None;
+    }
+    let mut id = [0u8; 4];
+    for i in 0..4 {
+        id[i] = packet[1 + i] ^ mask[i];
+    }
+    Some(u32::from_le_bytes(id))
+}
+
+/// Only reply with a 512B Valve `0x24 ConnectionClosed` to genuine Valve-sized handshake probes
+/// (`>= 512B` starting with `0x20` ChallengeRequest or `0x22` ConnectRequest), preventing any
+/// UDP reflection amplification (> 1x) from short or malformed packets.
+pub fn is_valve_handshake_probe(incoming: &[u8]) -> bool {
+    incoming.len() >= VALVE_HANDSHAKE_MIN_UDP
+        && matches!(incoming[0], VALVE_CHALLENGE_REQUEST | VALVE_CONNECT_REQUEST)
+}
+
 /// Extract client `connection_id` (protobuf field 1, fixed32, tag 0x0d) from a real Valve GNS
-/// `0x20` ChallengeRequest (padded wire format: `[0]=0x20, [1..3]=u16 LE proto len, [3..3+len]=proto, [..512]=0x00`).
+/// `0x20` ChallengeRequest or `0x22` ConnectRequest padded packet.
 fn extract_valve_challenge_conn_id(incoming: &[u8]) -> u32 {
-    if incoming.len() < 8 || incoming[0] != VALVE_CHALLENGE_REQUEST {
+    if incoming.len() < 8
+        || !matches!(incoming[0], VALVE_CHALLENGE_REQUEST | VALVE_CONNECT_REQUEST)
+    {
         return 0;
     }
     let proto_len = u16::from_le_bytes([incoming[1], incoming[2]]) as usize;
@@ -396,7 +759,7 @@ pub fn reject_for_packet(incoming: &[u8]) -> Vec<u8> {
     proto.push(0x2d);
     proto.extend_from_slice(&0u32.to_le_bytes());
 
-    let mut out = vec![0u8; 512];
+    let mut out = vec![0u8; VALVE_HANDSHAKE_MIN_UDP];
     out[0] = VALVE_CONNECTION_CLOSED;
     out[1..3].copy_from_slice(&(proto.len() as u16).to_le_bytes());
     out[3..3 + proto.len()].copy_from_slice(&proto);
@@ -434,6 +797,11 @@ mod tests {
         let (resp, server) = accept_request(&req, PSK, TIME, &mut server_rng()).unwrap();
         (hs.complete(&resp).unwrap(), server)
     }
+    fn pair_v2() -> (Codec, Codec) {
+        let (req, hs) = build_request_v2(PSK, TIME, &mut client_rng()).unwrap();
+        let (resp, server) = accept_request_v2(&req, PSK, TIME, &mut server_rng()).unwrap();
+        (hs.complete(&resp).unwrap(), server)
+    }
     #[test]
     fn matches_fixed_go_frames_both_directions() {
         let (req, hs) = build_request(PSK, TIME, &mut client_rng()).unwrap();
@@ -459,6 +827,66 @@ mod tests {
         assert_eq!(client.open(&sw), Ok((FAST_DL, b"pong".to_vec())));
     }
     #[test]
+    fn v2_valve_handshake_and_obfuscated_headers() {
+        let (req, hs) = build_request_v2(PSK, TIME, &mut client_rng()).unwrap();
+        assert_eq!(req.len(), 512);
+        assert_eq!(req[0], VALVE_CONNECT_REQUEST);
+        assert!(is_valve_handshake_probe(&req));
+        // Timestamp must never appear in plaintext inside Wire v2 handshake
+        let ts_bytes = TIME.to_be_bytes();
+        assert!(!req.windows(8).any(|w| w == ts_bytes));
+
+        let (resp, mut server) = accept_request_v2(&req, PSK, TIME, &mut server_rng()).unwrap();
+        assert_eq!(resp.len(), 512);
+        assert_eq!(resp[0], VALVE_CONNECT_OK);
+        let mut client = hs.complete(&resp).unwrap();
+        assert_eq!(client.wire_version(), WireVersion::V2);
+        assert_eq!(server.wire_version(), WireVersion::V2);
+        assert_eq!(client.conn_id(), server.conn_id());
+
+        let mask_key = header_mask_key(PSK);
+        let mut rng = client_rng();
+        let p1 = client.seal(b"hello-v2", COMBAT, 128, &mut rng).unwrap();
+        let p2 = client.seal(b"hello-v2-next", FAST_DL, 256, &mut rng).unwrap();
+        assert_eq!(p1.len(), 128);
+        assert_eq!(p2.len(), 256);
+        assert!(p1[0] == DATA || p1[0] == DATA_ALT);
+        assert!(p2[0] == DATA || p2[0] == DATA_ALT);
+        // Obfuscated conn_id and seq differ per packet and hide plaintext conn_id
+        assert_ne!(&p1[1..5], &client.conn_id().to_le_bytes());
+        assert_ne!(&p1[1..5], &p2[1..5]);
+        assert_ne!(&p1[5..9], &1u32.to_be_bytes());
+        assert_eq!(extract_conn_id_v2(&p1, &mask_key), Some(client.conn_id()));
+        assert_eq!(extract_conn_id_v2(&p2, &mask_key), Some(client.conn_id()));
+
+        assert_eq!(server.open(&p1), Ok((COMBAT, b"hello-v2".to_vec())));
+        assert_eq!(server.open(&p2), Ok((FAST_DL, b"hello-v2-next".to_vec())));
+        assert_eq!(server.open(&p1), Err(Error::Replay));
+
+        // Flipping outer lead byte or masked header fails authentication
+        let mut bad = p2.clone();
+        bad[0] ^= 1;
+        assert_eq!(server.open(&bad), Err(Error::Authentication));
+        let mut bad2 = p2.clone();
+        bad2[4] ^= 0x80;
+        assert_eq!(server.open(&bad2), Err(Error::Authentication));
+
+        // Server -> client works symmetrically
+        let s1 = server.seal(b"from-srv", COMBAT, 96, &mut rng).unwrap();
+        assert_eq!(client.open(&s1), Ok((COMBAT, b"from-srv".to_vec())));
+
+        // Wrong PSK fails v2 handshake
+        assert_eq!(
+            accept_request_v2(&req, "wrong-psk", TIME, &mut server_rng()).err(),
+            Some(Error::Handshake)
+        );
+        // Cross-version rejection (v2 req cannot verify as v1, v1 req cannot verify as v2)
+        assert_eq!(
+            verify_request_v1(&req, PSK, TIME),
+            Err(Error::Handshake)
+        );
+    }
+    #[test]
     fn independently_signed_clock_boundaries_and_psk() {
         for (skew, valid) in [(-61, false), (-60, true), (60, true), (61, false)] {
             let (req, _) = build_request(" secret ", TIME + skew, &mut client_rng()).unwrap();
@@ -470,6 +898,11 @@ mod tests {
                 accept_request(&req, "secret", TIME, &mut server_rng()),
                 Err(Error::Handshake)
             ));
+            let (req2, _) = build_request_v2(" secret ", TIME + skew, &mut client_rng()).unwrap();
+            assert_eq!(
+                accept_request_v2(&req2, " secret ", TIME, &mut server_rng()).is_ok(),
+                valid
+            );
         }
         let (req, hs) = build_request(PSK, TIME, &mut client_rng()).unwrap();
         let (mut resp, _) = accept_request(&req, PSK, TIME, &mut server_rng()).unwrap();
@@ -481,28 +914,35 @@ mod tests {
         ));
     }
     #[test]
-    fn authenticated_before_window_and_sequence_boundary() {
-        let (mut tx, mut rx) = pair();
-        let mut rng = client_rng();
-        let frames: Vec<_> = (0..65)
-            .map(|_| tx.seal(b"x", COMBAT, 28, &mut rng).unwrap())
-            .collect();
-        let mut bad = frames[64].clone();
-        bad[8] ^= 1;
-        assert_eq!(rx.open(&bad), Err(Error::Authentication));
-        assert!(rx.open(&frames[64]).is_ok());
-        assert_eq!(rx.open(&frames[0]), Err(Error::Replay));
-        assert!(rx.open(&frames[1]).is_ok());
-        assert_eq!(rx.open(&frames[1]), Err(Error::Replay));
-        assert!(!rx.replay.accept(0));
-        tx.seq = u32::MAX - 1;
-        let last = tx.seal(b"", IDLE, 60, &mut rng).unwrap();
-        assert_eq!(&last[5..9], &[255; 4]);
-        assert_eq!(rx.open(&last), Ok((IDLE, vec![])));
-        assert_eq!(
-            tx.seal(b"", IDLE, 0, &mut rng),
-            Err(Error::SequenceExhausted)
-        );
+    fn authenticated_before_2048_window_and_sequence_boundary() {
+        for (mut tx, mut rx) in [pair(), pair_v2()] {
+            let mut rng = client_rng();
+            let frames: Vec<_> = (0..2049)
+                .map(|_| tx.seal(b"x", COMBAT, 28, &mut rng).unwrap())
+                .collect();
+            // Tampered highest packet must not advance replay window
+            let mut bad = frames[2048].clone();
+            bad[8] ^= 1;
+            assert_eq!(rx.open(&bad), Err(Error::Authentication));
+            // Accept seq 2049 (index 2048)
+            assert!(rx.open(&frames[2048]).is_ok());
+            // seq 1 (index 0) is 2048 behind -> outside 2048-bit window
+            assert_eq!(rx.open(&frames[0]), Err(Error::Replay));
+            // seq 2 (index 1) is 2047 behind -> exact edge inside 2048-bit window
+            assert!(rx.open(&frames[1]).is_ok());
+            assert_eq!(rx.open(&frames[1]), Err(Error::Replay));
+            // seq 1900 (index 1899) -> well beyond legacy 64-bit window, accepted!
+            assert!(rx.open(&frames[1899]).is_ok());
+            assert_eq!(rx.open(&frames[1899]), Err(Error::Replay));
+            assert!(!rx.replay.accept(0));
+            tx.seq = u32::MAX - 1;
+            let last = tx.seal(b"", IDLE, 60, &mut rng).unwrap();
+            assert_eq!(rx.open(&last), Ok((IDLE, vec![])));
+            assert_eq!(
+                tx.seal(b"", IDLE, 0, &mut rng),
+                Err(Error::SequenceExhausted)
+            );
+        }
     }
     #[test]
     fn ignores_control_padding_and_caps_only_padded_sizes() {
@@ -520,22 +960,31 @@ mod tests {
         }
     }
     #[test]
-    fn valve_connection_closed_echoes_challenge_conn_id() {
-        // Real Valve 0x20 ChallengeRequest: [0]=0x20, [1..3]=u16 LE len (5), [3]=0x0d, [4..8]=conn_id, zero-padded to 512B
-        let mut challenge = vec![0u8; 512];
-        challenge[0] = VALVE_CHALLENGE_REQUEST;
-        challenge[1..3].copy_from_slice(&5u16.to_le_bytes());
-        challenge[3] = 0x0d;
-        challenge[4..8].copy_from_slice(&0x1234_5678u32.to_le_bytes());
-        let reply = reject_for_packet(&challenge);
-        assert_eq!(reply.len(), 512);
-        assert_eq!(reply[0], VALVE_CONNECTION_CLOSED);
-        let plen = u16::from_le_bytes([reply[1], reply[2]]) as usize;
-        assert!(plen > 10 && 3 + plen <= 512);
-        let proto = &reply[3..3 + plen];
-        let mut needle = vec![0x25u8];
-        needle.extend_from_slice(&0x1234_5678u32.to_le_bytes());
-        assert!(proto.windows(5).any(|w| w == needle.as_slice()));
+    fn valve_connection_closed_and_anti_amplification_gate() {
+        // Short packets must NEVER pass the Valve handshake probe gate (prevents 512x amplification)
+        assert!(!is_valve_handshake_probe(&[]));
+        assert!(!is_valve_handshake_probe(&[0x20, 0, 0]));
+        assert!(!is_valve_handshake_probe(&[0x01; 512]));
+        assert!(!is_valve_handshake_probe(&[0x20; 511]));
+
+        // Real Valve 0x20 ChallengeRequest and 0x22 ConnectRequest (512B) both pass and echo conn_id
+        for lead in [VALVE_CHALLENGE_REQUEST, VALVE_CONNECT_REQUEST] {
+            let mut probe = vec![0u8; 512];
+            probe[0] = lead;
+            probe[1..3].copy_from_slice(&5u16.to_le_bytes());
+            probe[3] = 0x0d;
+            probe[4..8].copy_from_slice(&0x1234_5678u32.to_le_bytes());
+            assert!(is_valve_handshake_probe(&probe));
+            let reply = reject_for_packet(&probe);
+            assert_eq!(reply.len(), 512);
+            assert_eq!(reply[0], VALVE_CONNECTION_CLOSED);
+            let plen = u16::from_le_bytes([reply[1], reply[2]]) as usize;
+            assert!(plen > 10 && 3 + plen <= 512);
+            let proto = &reply[3..3 + plen];
+            let mut needle = vec![0x25u8];
+            needle.extend_from_slice(&0x1234_5678u32.to_le_bytes());
+            assert!(proto.windows(5).any(|w| w == needle.as_slice()));
+        }
         assert_eq!(reject_packet().len(), 512);
         assert_eq!(reject_packet()[0], VALVE_CONNECTION_CLOSED);
     }
